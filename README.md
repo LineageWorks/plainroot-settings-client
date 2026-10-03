@@ -1,10 +1,10 @@
 # lattice-settings-client
 
 Typed C client for persistent session settings provided by
-`lattice-settingsd`. It hides the service's legacy D-Bus identity and exposes
-active theme selection, color scheme selection, per-output wallpaper lookup
-and update, plus wallpaper-change notifications. Consumers should depend on
-this library instead of issuing D-Bus calls directly.
+`lattice-settingsd`. It exposes active theme selection, color scheme
+selection, per-output wallpaper lookup and update, plus wallpaper-change
+notifications. Consumers should depend on this library instead of issuing
+D-Bus calls directly.
 
 Per-output wallpaper keys use stable Wayland output names such as `eDP-1`.
 They are distinct from connection-local output IDs. An empty wallpaper path

@@ -4,9 +4,9 @@
 #include <stdio.h>
 #include <string.h>
 
-#define BUS_NAME "com.github.ForgeDE.settingsd"
-#define OBJECT_PATH "/com/github/ForgeDE/settingsd"
-#define INTERFACE_NAME "com.github.ForgeDE.Settingsd"
+#define BUS_NAME "org.lattice.Settingsd"
+#define OBJECT_PATH "/org/lattice/Settingsd"
+#define INTERFACE_NAME "org.lattice.Settingsd"
 
 struct lattice_settings_client {
   GDBusConnection *connection;
