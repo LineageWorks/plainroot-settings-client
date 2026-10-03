@@ -58,6 +58,10 @@ lattice_settings_client_set_active_theme_v1(
     lattice_settings_client *client, const char *theme_id,
     char *error_buffer, size_t error_buffer_size);
 LATTICE_SETTINGS_CLIENT_API lattice_settings_result_v1
+lattice_settings_client_set_gtk_theme_v1(
+    lattice_settings_client *client, const char *theme_name,
+    char *error_buffer, size_t error_buffer_size);
+LATTICE_SETTINGS_CLIENT_API lattice_settings_result_v1
 lattice_settings_client_set_color_scheme_v1(
     lattice_settings_client *client, const char *color_scheme,
     char *error_buffer, size_t error_buffer_size);

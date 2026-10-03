@@ -129,6 +129,13 @@ lattice_settings_result_v1 lattice_settings_client_set_active_theme_v1(
                              error_buffer_size);
 }
 
+lattice_settings_result_v1 lattice_settings_client_set_gtk_theme_v1(
+    lattice_settings_client *client, const char *theme_name,
+    char *error_buffer, size_t error_buffer_size) {
+  return set_string_property(client, "GtkTheme", theme_name, error_buffer,
+                             error_buffer_size);
+}
+
 lattice_settings_result_v1 lattice_settings_client_set_color_scheme_v1(
     lattice_settings_client *client, const char *color_scheme,
     char *error_buffer, size_t error_buffer_size) {
