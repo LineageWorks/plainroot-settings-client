@@ -32,6 +32,7 @@ typedef enum lattice_settings_result_v1 {
 typedef enum lattice_settings_key_v1 {
   LATTICE_SETTINGS_KEY_ACTIVE_THEME = 1,
   LATTICE_SETTINGS_KEY_COLOR_SCHEME = 2,
+  LATTICE_SETTINGS_KEY_DEFAULT_OUTPUT = 3,
 } lattice_settings_key_v1;
 
 typedef void (*lattice_settings_wallpaper_changed_fn)(
@@ -53,6 +54,12 @@ LATTICE_SETTINGS_CLIENT_API lattice_settings_result_v1
 lattice_settings_client_get_color_scheme_v1(
     lattice_settings_client *client, char *value, size_t value_size,
     char *error_buffer, size_t error_buffer_size);
+/* Default output uses a stable Wayland output name. An empty value means the
+ * application should choose its documented fallback. */
+LATTICE_SETTINGS_CLIENT_API lattice_settings_result_v1
+lattice_settings_client_get_default_output_v1(
+    lattice_settings_client *client, char *value, size_t value_size,
+    char *error_buffer, size_t error_buffer_size);
 LATTICE_SETTINGS_CLIENT_API lattice_settings_result_v1
 lattice_settings_client_set_active_theme_v1(
     lattice_settings_client *client, const char *theme_id,
@@ -64,6 +71,10 @@ lattice_settings_client_set_gtk_theme_v1(
 LATTICE_SETTINGS_CLIENT_API lattice_settings_result_v1
 lattice_settings_client_set_color_scheme_v1(
     lattice_settings_client *client, const char *color_scheme,
+    char *error_buffer, size_t error_buffer_size);
+LATTICE_SETTINGS_CLIENT_API lattice_settings_result_v1
+lattice_settings_client_set_default_output_v1(
+    lattice_settings_client *client, const char *output_name,
     char *error_buffer, size_t error_buffer_size);
 
 LATTICE_SETTINGS_CLIENT_API lattice_settings_result_v1

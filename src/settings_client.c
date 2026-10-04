@@ -122,6 +122,13 @@ lattice_settings_result_v1 lattice_settings_client_get_color_scheme_v1(
                              error_buffer, error_buffer_size);
 }
 
+lattice_settings_result_v1 lattice_settings_client_get_default_output_v1(
+    lattice_settings_client *client, char *value, size_t value_size,
+    char *error_buffer, size_t error_buffer_size) {
+  return get_string_property(client, "DefaultOutput", value, value_size,
+                             error_buffer, error_buffer_size);
+}
+
 lattice_settings_result_v1 lattice_settings_client_set_active_theme_v1(
     lattice_settings_client *client, const char *theme_id,
     char *error_buffer, size_t error_buffer_size) {
@@ -140,6 +147,13 @@ lattice_settings_result_v1 lattice_settings_client_set_color_scheme_v1(
     lattice_settings_client *client, const char *color_scheme,
     char *error_buffer, size_t error_buffer_size) {
   return set_string_property(client, "ColorScheme", color_scheme,
+                             error_buffer, error_buffer_size);
+}
+
+lattice_settings_result_v1 lattice_settings_client_set_default_output_v1(
+    lattice_settings_client *client, const char *output_name,
+    char *error_buffer, size_t error_buffer_size) {
+  return set_string_property(client, "DefaultOutput", output_name,
                              error_buffer, error_buffer_size);
 }
 
@@ -242,6 +256,9 @@ static void selection_changed(GDBusConnection *connection,
     if (g_variant_lookup(changed, "ColorScheme", "&s", &value))
       client->selection_callback(client->selection_user_data,
                                  LATTICE_SETTINGS_KEY_COLOR_SCHEME, value);
+    if (g_variant_lookup(changed, "DefaultOutput", "&s", &value))
+      client->selection_callback(client->selection_user_data,
+                                 LATTICE_SETTINGS_KEY_DEFAULT_OUTPUT, value);
   }
   g_variant_unref(changed);
   g_variant_unref(invalidated);
