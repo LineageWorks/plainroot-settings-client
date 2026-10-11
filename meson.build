@@ -1,5 +1,5 @@
 project(
-  'lattice-settings-client',
+  'plainroot-settings-client',
   'c',
   version: '0.1.0',
   license: 'LGPL-3.0-or-later',
@@ -11,24 +11,24 @@ project(
 gio = dependency('gio-2.0', version: '>= 2.66')
 
 settings_client = shared_library(
-  'lattice-settings-client',
+  'plainroot-settings-client',
   'src/settings_client.c',
   include_directories: include_directories('include'),
   dependencies: gio,
-  c_args: ['-DLATTICE_SETTINGS_CLIENT_BUILD'],
+  c_args: ['-DPLAINROOT_SETTINGS_CLIENT_BUILD'],
   version: meson.project_version(),
   soversion: '0',
   gnu_symbol_visibility: 'hidden',
   install: true,
 )
 
-install_headers('include/lattice/settings/client.h', subdir: 'lattice/settings')
+install_headers('include/plainroot/settings/client.h', subdir: 'plainroot/settings')
 
 pkg = import('pkgconfig')
 pkg.generate(
   settings_client,
-  name: 'lattice-settings-client',
-  description: 'Typed client for the Lattice session settings service',
+  name: 'plainroot-settings-client',
+  description: 'Typed client for the PlainrootDE session settings service',
   subdirs: '.',
   requires_private: ['gio-2.0 >= 2.66'],
 )
