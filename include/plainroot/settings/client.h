@@ -22,11 +22,18 @@ extern "C" {
 
 typedef struct plainroot_settings_client plainroot_settings_client;
 
+/* Numeric values are stable and new result categories are appended. BUS_ERROR
+ * means the transport failure did not match a known category. */
 typedef enum plainroot_settings_result_v1 {
   PLAINROOT_SETTINGS_RESULT_OK = 0,
   PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT = 1,
   PLAINROOT_SETTINGS_RESULT_BUS_ERROR = 2,
   PLAINROOT_SETTINGS_RESULT_BUFFER_TOO_SMALL = 3,
+  PLAINROOT_SETTINGS_RESULT_SERVICE_UNAVAILABLE = 4,
+  PLAINROOT_SETTINGS_RESULT_TIMEOUT = 5,
+  PLAINROOT_SETTINGS_RESULT_PERMISSION_DENIED = 6,
+  PLAINROOT_SETTINGS_RESULT_STORAGE_FAILURE = 7,
+  PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR = 8,
 } plainroot_settings_result_v1;
 
 typedef enum plainroot_settings_key_v1 {
@@ -43,8 +50,25 @@ typedef void (*plainroot_settings_changed_fn)(
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_client *
 plainroot_settings_client_create_v1(char *error_buffer,
                                   size_t error_buffer_size);
+/* The result output is optional and receives a typed failure category if
+ * creating the session-bus connection fails. */
+PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_client *
+plainroot_settings_client_create_with_result_v1(
+    char *error_buffer, size_t error_buffer_size,
+    plainroot_settings_result_v1 *result);
 PLAINROOT_SETTINGS_CLIENT_API void
 plainroot_settings_client_destroy(plainroot_settings_client *client);
+
+/* Read the three user-facing selection settings in one service operation.
+ * The service captures all values together. No output is modified if a
+ * destination is invalid, too small, or the request fails. */
+PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
+plainroot_settings_client_get_selection_snapshot_v1(
+    plainroot_settings_client *client,
+    char *active_theme, size_t active_theme_size,
+    char *color_scheme, size_t color_scheme_size,
+    char *default_output, size_t default_output_size,
+    char *error_buffer, size_t error_buffer_size);
 
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
 plainroot_settings_client_get_active_theme_v1(

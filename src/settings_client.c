@@ -23,6 +23,63 @@ static void set_error(char *buffer, size_t size, const char *message) {
   g_strlcpy(buffer, message == NULL ? "unknown D-Bus error" : message, size);
 }
 
+static gboolean error_has_remote_name(const GError *error,
+                                      const char *expected_name) {
+  char *remote_name = g_dbus_error_get_remote_error(error);
+  gboolean matches = g_strcmp0(remote_name, expected_name) == 0;
+  g_free(remote_name);
+  return matches;
+}
+
+static plainroot_settings_result_v1 result_from_error(const GError *error) {
+  if (error == NULL) return PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR;
+
+  if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT) ||
+      error_has_remote_name(error,
+          "org.plainroot.Settingsd.Error.InvalidArgument") ||
+      error_has_remote_name(error, "org.freedesktop.DBus.Error.InvalidArgs"))
+    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
+  if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) ||
+      error_has_remote_name(error, "org.freedesktop.DBus.Error.NoReply") ||
+      error_has_remote_name(error, "org.freedesktop.DBus.Error.Timeout") ||
+      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY) ||
+      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_TIMEOUT) ||
+      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_TIMED_OUT))
+    return PLAINROOT_SETTINGS_RESULT_TIMEOUT;
+  if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CONNECTION_REFUSED) ||
+      g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED) ||
+      g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CLOSED))
+    return PLAINROOT_SETTINGS_RESULT_SERVICE_UNAVAILABLE;
+  if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED) ||
+      error_has_remote_name(error,
+          "org.plainroot.Settingsd.Error.PermissionDenied") ||
+      error_has_remote_name(error, "org.freedesktop.DBus.Error.AccessDenied") ||
+      error_has_remote_name(error, "org.freedesktop.DBus.Error.NotAuthorized") ||
+      error_has_remote_name(error, "org.freedesktop.DBus.Error.AuthFailed") ||
+      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED) ||
+      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_AUTH_FAILED))
+    return PLAINROOT_SETTINGS_RESULT_PERMISSION_DENIED;
+  if (error_has_remote_name(error,
+          "org.plainroot.Settingsd.Error.StorageFailure"))
+    return PLAINROOT_SETTINGS_RESULT_STORAGE_FAILURE;
+  if (error_has_remote_name(error,
+          "org.plainroot.Settingsd.Error.OperationFailed"))
+    return PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR;
+  if (error_has_remote_name(error,
+          "org.freedesktop.DBus.Error.ServiceUnknown") ||
+      error_has_remote_name(error,
+          "org.freedesktop.DBus.Error.NameHasNoOwner") ||
+      error_has_remote_name(error, "org.freedesktop.DBus.Error.NoServer") ||
+      error_has_remote_name(error, "org.freedesktop.DBus.Error.Disconnected") ||
+      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
+      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER) ||
+      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_SERVER) ||
+      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_DISCONNECTED))
+    return PLAINROOT_SETTINGS_RESULT_SERVICE_UNAVAILABLE;
+
+  return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+}
+
 static plainroot_settings_result_v1 set_string_property(
     plainroot_settings_client *client, const char *property, const char *value,
     char *error_buffer, size_t error_buffer_size) {
@@ -38,8 +95,9 @@ static plainroot_settings_result_v1 set_string_property(
       G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &error);
   if (reply == NULL) {
     set_error(error_buffer, error_buffer_size, error->message);
+    plainroot_settings_result_v1 result = result_from_error(error);
     g_clear_error(&error);
-    return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+    return result;
   }
   g_variant_unref(reply);
   return PLAINROOT_SETTINGS_RESULT_OK;
@@ -60,8 +118,9 @@ static plainroot_settings_result_v1 get_string_property(
       G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &error);
   if (reply == NULL) {
     set_error(error_buffer, error_buffer_size, error->message);
+    plainroot_settings_result_v1 result = result_from_error(error);
     g_clear_error(&error);
-    return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+    return result;
   }
   GVariant *boxed = g_variant_get_child_value(reply, 0);
   GVariant *inner = g_variant_get_variant(boxed);
@@ -84,15 +143,25 @@ static plainroot_settings_result_v1 get_string_property(
 
 plainroot_settings_client *plainroot_settings_client_create_v1(
     char *error_buffer, size_t error_buffer_size) {
+  return plainroot_settings_client_create_with_result_v1(
+      error_buffer, error_buffer_size, NULL);
+}
+
+plainroot_settings_client *plainroot_settings_client_create_with_result_v1(
+    char *error_buffer, size_t error_buffer_size,
+    plainroot_settings_result_v1 *result) {
   GError *error = NULL;
   plainroot_settings_client *client = g_new0(plainroot_settings_client, 1);
+  if (result != NULL) *result = PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR;
   client->connection = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
   if (client->connection == NULL) {
     set_error(error_buffer, error_buffer_size, error->message);
+    if (result != NULL) *result = result_from_error(error);
     g_clear_error(&error);
     g_free(client);
     return NULL;
   }
+  if (result != NULL) *result = PLAINROOT_SETTINGS_RESULT_OK;
   return client;
 }
 
@@ -106,6 +175,50 @@ void plainroot_settings_client_destroy(plainroot_settings_client *client) {
                                          client->wallpaper_subscription);
   g_clear_object(&client->connection);
   g_free(client);
+}
+
+plainroot_settings_result_v1
+plainroot_settings_client_get_selection_snapshot_v1(
+    plainroot_settings_client *client,
+    char *active_theme, size_t active_theme_size,
+    char *color_scheme, size_t color_scheme_size,
+    char *default_output, size_t default_output_size,
+    char *error_buffer, size_t error_buffer_size) {
+  GError *error = NULL;
+  GVariant *reply;
+  const char *theme;
+  const char *scheme;
+  const char *output;
+  if (client == NULL || active_theme == NULL || active_theme_size == 0 ||
+      color_scheme == NULL || color_scheme_size == 0 ||
+      default_output == NULL || default_output_size == 0)
+    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
+
+  reply = g_dbus_connection_call_sync(
+      client->connection, BUS_NAME, OBJECT_PATH, INTERFACE_NAME,
+      "GetSelectionSnapshot", NULL, G_VARIANT_TYPE("(sss)"),
+      G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &error);
+  if (reply == NULL) {
+    set_error(error_buffer, error_buffer_size, error->message);
+    plainroot_settings_result_v1 result = result_from_error(error);
+    g_clear_error(&error);
+    return result;
+  }
+
+  g_variant_get(reply, "(&s&s&s)", &theme, &scheme, &output);
+  if (strlen(theme) + 1 > active_theme_size ||
+      strlen(scheme) + 1 > color_scheme_size ||
+      strlen(output) + 1 > default_output_size) {
+    set_error(error_buffer, error_buffer_size,
+              "settings snapshot does not fit the destination buffers");
+    g_variant_unref(reply);
+    return PLAINROOT_SETTINGS_RESULT_BUFFER_TOO_SMALL;
+  }
+  memcpy(active_theme, theme, strlen(theme) + 1);
+  memcpy(color_scheme, scheme, strlen(scheme) + 1);
+  memcpy(default_output, output, strlen(output) + 1);
+  g_variant_unref(reply);
+  return PLAINROOT_SETTINGS_RESULT_OK;
 }
 
 plainroot_settings_result_v1 plainroot_settings_client_get_active_theme_v1(
@@ -172,8 +285,9 @@ plainroot_settings_result_v1 plainroot_settings_client_get_wallpaper_for_output_
       G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &error);
   if (reply == NULL) {
     set_error(error_buffer, error_buffer_size, error->message);
+    plainroot_settings_result_v1 result = result_from_error(error);
     g_clear_error(&error);
-    return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+    return result;
   }
   g_variant_get(reply, "(&s)", &path);
   const size_t length = strlen(path);
@@ -204,8 +318,9 @@ plainroot_settings_result_v1 plainroot_settings_client_set_wallpaper_for_output_
       NULL, G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &error);
   if (reply == NULL) {
     set_error(error_buffer, error_buffer_size, error->message);
+    plainroot_settings_result_v1 result = result_from_error(error);
     g_clear_error(&error);
-    return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+    return result;
   }
   g_variant_unref(reply);
   return PLAINROOT_SETTINGS_RESULT_OK;
@@ -279,7 +394,8 @@ plainroot_settings_result_v1 plainroot_settings_client_subscribe_changes_v1(
       "PropertiesChanged", OBJECT_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
       selection_changed, client, NULL);
   return client->selection_subscription == 0
-      ? PLAINROOT_SETTINGS_RESULT_BUS_ERROR : PLAINROOT_SETTINGS_RESULT_OK;
+      ? PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR
+      : PLAINROOT_SETTINGS_RESULT_OK;
 }
 
 plainroot_settings_result_v1
@@ -298,7 +414,8 @@ plainroot_settings_client_subscribe_wallpaper_changes_v1(
       "WallpaperForOutputChanged", OBJECT_PATH, NULL,
       G_DBUS_SIGNAL_FLAGS_NONE, wallpaper_changed, client, NULL);
   return client->wallpaper_subscription == 0
-      ? PLAINROOT_SETTINGS_RESULT_BUS_ERROR : PLAINROOT_SETTINGS_RESULT_OK;
+      ? PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR
+      : PLAINROOT_SETTINGS_RESULT_OK;
 }
 
 void plainroot_settings_client_dispatch_v1(plainroot_settings_client *client) {

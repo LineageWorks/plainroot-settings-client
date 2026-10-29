@@ -12,6 +12,15 @@ clears an assignment so wallpaperd can return to its Lua configuration.
 Callbacks run when the caller dispatches the client with
 `plainroot_settings_client_dispatch_v1`.
 
+`plainroot_settings_client_get_selection_snapshot_v1` reads active theme,
+color scheme, and default output in one settingsd request. It leaves all three
+destination buffers untouched if any buffer is too small or the request fails.
+The snapshot groups one read response; it does not make separate setting writes
+transactional.
+Result codes distinguish invalid arguments, unavailable service, timeout,
+permission denial, storage failure, and other operation errors. The older
+`BUS_ERROR` value remains for unclassified transport failures.
+
 ## Build
 
 ```sh
