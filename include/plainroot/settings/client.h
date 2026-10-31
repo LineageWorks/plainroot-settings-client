@@ -34,6 +34,7 @@ typedef enum plainroot_settings_result_v1 {
   PLAINROOT_SETTINGS_RESULT_PERMISSION_DENIED = 6,
   PLAINROOT_SETTINGS_RESULT_STORAGE_FAILURE = 7,
   PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR = 8,
+  PLAINROOT_SETTINGS_RESULT_CONFLICT = 9,
 } plainroot_settings_result_v1;
 
 typedef enum plainroot_settings_key_v1 {
@@ -68,6 +69,30 @@ plainroot_settings_client_get_selection_snapshot_v1(
     char *active_theme, size_t active_theme_size,
     char *color_scheme, size_t color_scheme_size,
     char *default_output, size_t default_output_size,
+    char *error_buffer, size_t error_buffer_size);
+
+/* Capture the settings relevant to an Appearance apply in one daemon call.
+ * output_name may be empty when the operation does not assign a wallpaper. */
+PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
+plainroot_settings_client_get_appearance_snapshot_v1(
+    plainroot_settings_client *client, const char *output_name,
+    char *active_theme, size_t active_theme_size,
+    char *gtk_theme, size_t gtk_theme_size,
+    char *color_scheme, size_t color_scheme_size,
+    char *wallpaper_path, size_t wallpaper_path_size,
+    char *error_buffer, size_t error_buffer_size);
+
+/* Compare against a previously captured snapshot and update all appearance
+ * selections plus an optional output wallpaper in one service transaction.
+ * An empty output name means no wallpaper assignment is part of this update. */
+PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
+plainroot_settings_client_apply_appearance_v1(
+    plainroot_settings_client *client,
+    const char *expected_active_theme, const char *expected_gtk_theme,
+    const char *expected_color_scheme, const char *expected_wallpaper_path,
+    const char *active_theme, const char *gtk_theme,
+    const char *color_scheme, const char *output_name,
+    const char *wallpaper_path,
     char *error_buffer, size_t error_buffer_size);
 
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1

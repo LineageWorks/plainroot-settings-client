@@ -66,6 +66,9 @@ static plainroot_settings_result_v1 result_from_error(const GError *error) {
           "org.plainroot.Settingsd.Error.OperationFailed"))
     return PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR;
   if (error_has_remote_name(error,
+          "org.plainroot.Settingsd.Error.Conflict"))
+    return PLAINROOT_SETTINGS_RESULT_CONFLICT;
+  if (error_has_remote_name(error,
           "org.freedesktop.DBus.Error.ServiceUnknown") ||
       error_has_remote_name(error,
           "org.freedesktop.DBus.Error.NameHasNoOwner") ||
@@ -217,6 +220,88 @@ plainroot_settings_client_get_selection_snapshot_v1(
   memcpy(active_theme, theme, strlen(theme) + 1);
   memcpy(color_scheme, scheme, strlen(scheme) + 1);
   memcpy(default_output, output, strlen(output) + 1);
+  g_variant_unref(reply);
+  return PLAINROOT_SETTINGS_RESULT_OK;
+}
+
+plainroot_settings_result_v1
+plainroot_settings_client_get_appearance_snapshot_v1(
+    plainroot_settings_client *client, const char *output_name,
+    char *active_theme, size_t active_theme_size,
+    char *gtk_theme, size_t gtk_theme_size,
+    char *color_scheme, size_t color_scheme_size,
+    char *wallpaper_path, size_t wallpaper_path_size,
+    char *error_buffer, size_t error_buffer_size) {
+  GError *error = NULL;
+  GVariant *reply;
+  const char *active;
+  const char *gtk;
+  const char *scheme;
+  const char *wallpaper;
+  if (client == NULL || output_name == NULL || active_theme == NULL ||
+      active_theme_size == 0 || gtk_theme == NULL || gtk_theme_size == 0 ||
+      color_scheme == NULL || color_scheme_size == 0 || wallpaper_path == NULL ||
+      wallpaper_path_size == 0)
+    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
+  reply = g_dbus_connection_call_sync(
+      client->connection, BUS_NAME, OBJECT_PATH, INTERFACE_NAME,
+      "GetAppearanceSnapshot", g_variant_new("(s)", output_name),
+      G_VARIANT_TYPE("(ssss)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &error);
+  if (reply == NULL) {
+    set_error(error_buffer, error_buffer_size, error->message);
+    plainroot_settings_result_v1 result = result_from_error(error);
+    g_clear_error(&error);
+    return result;
+  }
+  g_variant_get(reply, "(&s&s&s&s)", &active, &gtk, &scheme, &wallpaper);
+  if (strlen(active) + 1 > active_theme_size ||
+      strlen(gtk) + 1 > gtk_theme_size ||
+      strlen(scheme) + 1 > color_scheme_size ||
+      strlen(wallpaper) + 1 > wallpaper_path_size) {
+    set_error(error_buffer, error_buffer_size,
+              "appearance snapshot does not fit the destination buffers");
+    g_variant_unref(reply);
+    return PLAINROOT_SETTINGS_RESULT_BUFFER_TOO_SMALL;
+  }
+  memcpy(active_theme, active, strlen(active) + 1);
+  memcpy(gtk_theme, gtk, strlen(gtk) + 1);
+  memcpy(color_scheme, scheme, strlen(scheme) + 1);
+  memcpy(wallpaper_path, wallpaper, strlen(wallpaper) + 1);
+  g_variant_unref(reply);
+  return PLAINROOT_SETTINGS_RESULT_OK;
+}
+
+plainroot_settings_result_v1
+plainroot_settings_client_apply_appearance_v1(
+    plainroot_settings_client *client,
+    const char *expected_active_theme, const char *expected_gtk_theme,
+    const char *expected_color_scheme, const char *expected_wallpaper_path,
+    const char *active_theme, const char *gtk_theme,
+    const char *color_scheme, const char *output_name,
+    const char *wallpaper_path,
+    char *error_buffer, size_t error_buffer_size) {
+  GError *error = NULL;
+  GVariant *reply;
+  if (client == NULL || expected_active_theme == NULL ||
+      expected_gtk_theme == NULL || expected_color_scheme == NULL ||
+      expected_wallpaper_path == NULL || active_theme == NULL ||
+      gtk_theme == NULL || color_scheme == NULL || output_name == NULL ||
+      wallpaper_path == NULL)
+    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
+  reply = g_dbus_connection_call_sync(
+      client->connection, BUS_NAME, OBJECT_PATH, INTERFACE_NAME,
+      "ApplyAppearance",
+      g_variant_new("(sssssssss)", expected_active_theme,
+                    expected_gtk_theme, expected_color_scheme,
+                    expected_wallpaper_path, active_theme, gtk_theme,
+                    color_scheme, output_name, wallpaper_path),
+      NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &error);
+  if (reply == NULL) {
+    set_error(error_buffer, error_buffer_size, error->message);
+    plainroot_settings_result_v1 result = result_from_error(error);
+    g_clear_error(&error);
+    return result;
+  }
   g_variant_unref(reply);
   return PLAINROOT_SETTINGS_RESULT_OK;
 }
