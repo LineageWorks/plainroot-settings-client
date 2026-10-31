@@ -8,13 +8,14 @@ project(
   default_options: ['warning_level=3', 'c_std=c11'],
 )
 
-gio = dependency('gio-2.0', version: '>= 2.66')
+glib = dependency('glib-2.0', version: '>= 2.58')
+systemd = dependency('libsystemd')
 
 settings_client = shared_library(
   'plainroot-settings-client',
   'src/settings_client.c',
   include_directories: include_directories('include'),
-  dependencies: gio,
+  dependencies: [glib, systemd],
   c_args: ['-DPLAINROOT_SETTINGS_CLIENT_BUILD'],
   version: meson.project_version(),
   soversion: '0',
@@ -30,5 +31,5 @@ pkg.generate(
   name: 'plainroot-settings-client',
   description: 'Typed client for the PlainrootDE session settings service',
   subdirs: '.',
-  requires_private: ['gio-2.0 >= 2.66'],
+  requires_private: ['glib-2.0 >= 2.58', 'libsystemd'],
 )

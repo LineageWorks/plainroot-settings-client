@@ -9,8 +9,16 @@ should depend on this library instead of issuing D-Bus calls directly.
 Per-output wallpaper keys use stable Wayland output names such as `eDP-1`.
 They are distinct from connection-local output IDs. An empty wallpaper path
 clears an assignment so wallpaperd can return to its Lua configuration.
-Callbacks run when the caller dispatches the client with
-`plainroot_settings_client_dispatch_v1`.
+The client uses libsystemd sd-bus for session-bus IPC and GLib only to attach
+the sd-bus descriptor to the default main context. It does not depend on GIO.
+The descriptor source tracks sd-bus poll events and deadlines so it wakes
+integrated GLib event loops when notifications arrive. Signal handlers only
+queue copied values; consumer callbacks run when the thread that created the
+client calls `plainroot_settings_client_dispatch_v1`.
+
+Synchronous calls and subscription changes are serialized and may be made
+from multiple threads. Dispatch callbacks always run on the client-creation
+thread. Do not destroy a client while another call is using its handle.
 
 `plainroot_settings_client_get_selection_snapshot_v1` reads active theme,
 color scheme, and default output in one settingsd request. It leaves all three
@@ -37,7 +45,9 @@ meson compile -C builddir
 ```
 
 Meson installs `<plainroot/settings/client.h>`, the shared library, and the
-`plainroot-settings-client` pkg-config module.
+`plainroot-settings-client` pkg-config module. The library privately depends
+on `glib-2.0` (2.58 or newer) and `libsystemd`; its public C ABI exposes neither
+dependency's types.
 
 ## License
 

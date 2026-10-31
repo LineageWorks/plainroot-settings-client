@@ -1,147 +1,464 @@
 #include <plainroot/settings/client.h>
 
-#include <gio/gio.h>
+#include <errno.h>
+#include <glib.h>
+#include <poll.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <systemd/sd-bus.h>
 
 #define BUS_NAME "org.plainroot.Settingsd"
 #define OBJECT_PATH "/org/plainroot/Settingsd"
 #define INTERFACE_NAME "org.plainroot.Settingsd"
+#define PROPERTIES_INTERFACE "org.freedesktop.DBus.Properties"
+#define GET_TIMEOUT_USEC UINT64_C(3000000)
+#define APPLY_TIMEOUT_USEC UINT64_C(5000000)
+
+typedef enum notification_type {
+  NOTIFICATION_SELECTION,
+  NOTIFICATION_WALLPAPER,
+} notification_type;
+
+typedef struct notification {
+  notification_type type;
+  plainroot_settings_key_v1 key;
+  char *first;
+  char *second;
+  struct notification *next;
+} notification;
 
 struct plainroot_settings_client {
-  GDBusConnection *connection;
-  guint selection_subscription;
-  guint wallpaper_subscription;
+  sd_bus *bus;
+  sd_bus_slot *selection_slot;
+  sd_bus_slot *wallpaper_slot;
+  GSource *bus_source;
+  GMutex mutex;
+  gatomicrefcount references;
+  GThread *owner_thread;
+  gboolean destroying;
+  gboolean bus_failed;
   plainroot_settings_changed_fn selection_callback;
   void *selection_user_data;
   plainroot_settings_wallpaper_changed_fn wallpaper_callback;
   void *wallpaper_user_data;
+  notification *notifications_head;
+  notification *notifications_tail;
 };
 
-static void set_error(char *buffer, size_t size, const char *message) {
+typedef struct bus_source {
+  GSource source;
+  plainroot_settings_client *client;
+  gpointer fd_tag;
+  gint64 deadline_usec;
+} bus_source;
+
+static void set_error(char *buffer, size_t size, const char *name,
+                      const char *message, int error_number) {
   if (buffer == NULL || size == 0) return;
-  g_strlcpy(buffer, message == NULL ? "unknown D-Bus error" : message, size);
+  if (name != NULL && message != NULL) {
+    (void)snprintf(buffer, size, "%s: %s", name, message);
+  } else if (message != NULL) {
+    (void)snprintf(buffer, size, "%s", message);
+  } else if (error_number < 0) {
+    (void)snprintf(buffer, size, "%s", strerror(-error_number));
+  } else {
+    (void)snprintf(buffer, size, "unknown D-Bus error");
+  }
 }
 
-static gboolean error_has_remote_name(const GError *error,
-                                      const char *expected_name) {
-  char *remote_name = g_dbus_error_get_remote_error(error);
-  gboolean matches = g_strcmp0(remote_name, expected_name) == 0;
-  g_free(remote_name);
-  return matches;
+static gboolean error_name_is(const sd_bus_error *error,
+                              const char *expected_name) {
+  return error != NULL && error->name != NULL &&
+         strcmp(error->name, expected_name) == 0;
 }
 
-static plainroot_settings_result_v1 result_from_error(const GError *error) {
-  if (error == NULL) return PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR;
-
-  if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT) ||
-      error_has_remote_name(error,
-          "org.plainroot.Settingsd.Error.InvalidArgument") ||
-      error_has_remote_name(error, "org.freedesktop.DBus.Error.InvalidArgs"))
+static plainroot_settings_result_v1 result_from_error(
+    int error_number, const sd_bus_error *error) {
+  if (error_number == -EINVAL ||
+      error_name_is(error, "org.plainroot.Settingsd.Error.InvalidArgument") ||
+      error_name_is(error, "org.freedesktop.DBus.Error.InvalidArgs"))
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) ||
-      error_has_remote_name(error, "org.freedesktop.DBus.Error.NoReply") ||
-      error_has_remote_name(error, "org.freedesktop.DBus.Error.Timeout") ||
-      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY) ||
-      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_TIMEOUT) ||
-      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_TIMED_OUT))
+  if (error_number == -ETIMEDOUT ||
+      error_name_is(error, "org.freedesktop.DBus.Error.NoReply") ||
+      error_name_is(error, "org.freedesktop.DBus.Error.Timeout"))
     return PLAINROOT_SETTINGS_RESULT_TIMEOUT;
-  if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CONNECTION_REFUSED) ||
-      g_error_matches(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED) ||
-      g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CLOSED))
-    return PLAINROOT_SETTINGS_RESULT_SERVICE_UNAVAILABLE;
-  if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED) ||
-      error_has_remote_name(error,
-          "org.plainroot.Settingsd.Error.PermissionDenied") ||
-      error_has_remote_name(error, "org.freedesktop.DBus.Error.AccessDenied") ||
-      error_has_remote_name(error, "org.freedesktop.DBus.Error.NotAuthorized") ||
-      error_has_remote_name(error, "org.freedesktop.DBus.Error.AuthFailed") ||
-      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED) ||
-      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_AUTH_FAILED))
+  if (error_number == -EACCES || error_number == -EPERM ||
+      error_name_is(error,
+                    "org.plainroot.Settingsd.Error.PermissionDenied") ||
+      error_name_is(error, "org.freedesktop.DBus.Error.AccessDenied") ||
+      error_name_is(error, "org.freedesktop.DBus.Error.NotAuthorized") ||
+      error_name_is(error, "org.freedesktop.DBus.Error.AuthFailed"))
     return PLAINROOT_SETTINGS_RESULT_PERMISSION_DENIED;
-  if (error_has_remote_name(error,
-          "org.plainroot.Settingsd.Error.StorageFailure"))
+  if (error_name_is(error, "org.plainroot.Settingsd.Error.StorageFailure"))
     return PLAINROOT_SETTINGS_RESULT_STORAGE_FAILURE;
-  if (error_has_remote_name(error,
-          "org.plainroot.Settingsd.Error.OperationFailed"))
+  if (error_name_is(error, "org.plainroot.Settingsd.Error.OperationFailed"))
     return PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR;
-  if (error_has_remote_name(error,
-          "org.plainroot.Settingsd.Error.Conflict"))
+  if (error_name_is(error, "org.plainroot.Settingsd.Error.Conflict"))
     return PLAINROOT_SETTINGS_RESULT_CONFLICT;
-  if (error_has_remote_name(error,
-          "org.freedesktop.DBus.Error.ServiceUnknown") ||
-      error_has_remote_name(error,
-          "org.freedesktop.DBus.Error.NameHasNoOwner") ||
-      error_has_remote_name(error, "org.freedesktop.DBus.Error.NoServer") ||
-      error_has_remote_name(error, "org.freedesktop.DBus.Error.Disconnected") ||
-      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
-      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER) ||
-      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_SERVER) ||
-      g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_DISCONNECTED))
+  if (error_number == -ECONNREFUSED || error_number == -ENOTCONN ||
+      error_number == -ECONNRESET || error_number == -EHOSTUNREACH ||
+      error_number == -ENOENT ||
+      error_name_is(error, "org.freedesktop.DBus.Error.ServiceUnknown") ||
+      error_name_is(error, "org.freedesktop.DBus.Error.NameHasNoOwner") ||
+      error_name_is(error, "org.freedesktop.DBus.Error.NoServer") ||
+      error_name_is(error, "org.freedesktop.DBus.Error.Disconnected"))
     return PLAINROOT_SETTINGS_RESULT_SERVICE_UNAVAILABLE;
-
   return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
 }
 
-static plainroot_settings_result_v1 set_string_property(
-    plainroot_settings_client *client, const char *property, const char *value,
-    char *error_buffer, size_t error_buffer_size) {
-  GError *error = NULL;
-  GVariant *reply;
-  if (client == NULL || property == NULL || value == NULL)
-    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  reply = g_dbus_connection_call_sync(
-      client->connection, BUS_NAME, OBJECT_PATH,
-      "org.freedesktop.DBus.Properties", "Set",
-      g_variant_new("(ssv)", INTERFACE_NAME, property,
-                    g_variant_new_string(value)), NULL,
-      G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &error);
-  if (reply == NULL) {
-    set_error(error_buffer, error_buffer_size, error->message);
-    plainroot_settings_result_v1 result = result_from_error(error);
-    g_clear_error(&error);
-    return result;
+static void client_ref(plainroot_settings_client *client) {
+  g_atomic_ref_count_inc(&client->references);
+}
+
+static void free_notification(notification *item) {
+  if (item == NULL) return;
+  free(item->first);
+  free(item->second);
+  free(item);
+}
+
+static char *copy_string(const char *value) {
+  const size_t size = strlen(value) + 1;
+  char *copy = malloc(size);
+  if (copy != NULL) memcpy(copy, value, size);
+  return copy;
+}
+
+static void client_unref(plainroot_settings_client *client) {
+  if (!g_atomic_ref_count_dec(&client->references)) return;
+  notification *item = client->notifications_head;
+  while (item != NULL) {
+    notification *next = item->next;
+    free_notification(item);
+    item = next;
   }
-  g_variant_unref(reply);
-  return PLAINROOT_SETTINGS_RESULT_OK;
+  sd_bus_slot_unref(client->selection_slot);
+  sd_bus_slot_unref(client->wallpaper_slot);
+  if (client->bus != NULL) {
+    sd_bus_close(client->bus);
+    sd_bus_unref(client->bus);
+  }
+  g_mutex_clear(&client->mutex);
+  free(client);
+}
+
+/* The bus mutex is held by every caller of this function. */
+static void queue_notification(plainroot_settings_client *client,
+                               notification_type type,
+                               plainroot_settings_key_v1 key,
+                               const char *first, const char *second) {
+  notification *item = calloc(1, sizeof(*item));
+  if (item == NULL) return;
+  item->type = type;
+  item->key = key;
+  item->first = copy_string(first == NULL ? "" : first);
+  if (second != NULL) item->second = copy_string(second);
+  if (item->first == NULL || (second != NULL && item->second == NULL)) {
+    free_notification(item);
+    return;
+  }
+  if (client->notifications_tail != NULL)
+    client->notifications_tail->next = item;
+  else
+    client->notifications_head = item;
+  client->notifications_tail = item;
+}
+
+static int new_method_message(plainroot_settings_client *client,
+                              const char *interface, const char *method,
+                              sd_bus_message **message) {
+  int result;
+  if (client == NULL || interface == NULL || method == NULL ||
+      message == NULL)
+    return -EINVAL;
+  *message = NULL;
+  g_mutex_lock(&client->mutex);
+  if (client->destroying || client->bus_failed || client->bus == NULL)
+    result = -ENOTCONN;
+  else
+    result = sd_bus_message_new_method_call(client->bus, message, BUS_NAME,
+                                            OBJECT_PATH, interface, method);
+  g_mutex_unlock(&client->mutex);
+  return result;
+}
+
+static int call_request(plainroot_settings_client *client,
+                        sd_bus_message *request, uint64_t timeout_usec,
+                        sd_bus_error *error, sd_bus_message **reply) {
+  int result;
+  if (reply != NULL) *reply = NULL;
+  g_mutex_lock(&client->mutex);
+  if (client->destroying || client->bus_failed || client->bus == NULL)
+    result = -ENOTCONN;
+  else
+    result = sd_bus_call(client->bus, request, timeout_usec, error, reply);
+  g_mutex_unlock(&client->mutex);
+  sd_bus_message_unref(request);
+  return result;
+}
+
+static int call_method(plainroot_settings_client *client,
+                       const char *interface, const char *method,
+                       uint64_t timeout_usec, sd_bus_error *error,
+                       sd_bus_message **reply, const char *types, ...) {
+  sd_bus_message *request = NULL;
+  int result = new_method_message(client, interface, method, &request);
+  if (result < 0) return result;
+  if (types != NULL && types[0] != '\0') {
+    va_list arguments;
+    va_start(arguments, types);
+    result = sd_bus_message_appendv(request, types, arguments);
+    va_end(arguments);
+    if (result < 0) {
+      sd_bus_message_unref(request);
+      return result;
+    }
+  }
+  return call_request(client, request, timeout_usec, error, reply);
+}
+
+static plainroot_settings_result_v1 finish_call(
+    int call_result, const sd_bus_error *error,
+    char *error_buffer, size_t error_buffer_size) {
+  if (call_result >= 0) return PLAINROOT_SETTINGS_RESULT_OK;
+  set_error(error_buffer, error_buffer_size,
+            error == NULL ? NULL : error->name,
+            error == NULL ? NULL : error->message, call_result);
+  return result_from_error(call_result, error);
 }
 
 static plainroot_settings_result_v1 get_string_property(
     plainroot_settings_client *client, const char *property, char *value,
     size_t value_size, char *error_buffer, size_t error_buffer_size) {
-  GError *error = NULL;
-  GVariant *reply;
-  const char *text;
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  sd_bus_message *reply = NULL;
+  const char *text = NULL;
+  int result;
   if (client == NULL || property == NULL || value == NULL || value_size == 0)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  reply = g_dbus_connection_call_sync(
-      client->connection, BUS_NAME, OBJECT_PATH,
-      "org.freedesktop.DBus.Properties", "Get",
-      g_variant_new("(ss)", INTERFACE_NAME, property),
-      G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &error);
-  if (reply == NULL) {
-    set_error(error_buffer, error_buffer_size, error->message);
-    plainroot_settings_result_v1 result = result_from_error(error);
-    g_clear_error(&error);
-    return result;
+  result = call_method(client, PROPERTIES_INTERFACE, "Get",
+                       GET_TIMEOUT_USEC, &error, &reply, "ss",
+                       INTERFACE_NAME, property);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped =
+        finish_call(result, &error, error_buffer, error_buffer_size);
+    sd_bus_error_free(&error);
+    return mapped;
   }
-  GVariant *boxed = g_variant_get_child_value(reply, 0);
-  GVariant *inner = g_variant_get_variant(boxed);
-  text = g_variant_get_string(inner, NULL);
+  result = sd_bus_message_enter_container(reply, SD_BUS_TYPE_VARIANT, "s");
+  if (result > 0) result = sd_bus_message_read(reply, "s", &text);
+  if (result <= 0 || text == NULL) {
+    set_error(error_buffer, error_buffer_size, NULL,
+              "settings property reply was not a string", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
+    return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+  }
   const size_t length = strlen(text);
   if (length + 1 > value_size) {
-    set_error(error_buffer, error_buffer_size,
-              "settings value does not fit the destination buffer");
-    g_variant_unref(inner);
-    g_variant_unref(boxed);
-    g_variant_unref(reply);
+    set_error(error_buffer, error_buffer_size, NULL,
+              "settings value does not fit the destination buffer", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
     return PLAINROOT_SETTINGS_RESULT_BUFFER_TOO_SMALL;
   }
   memcpy(value, text, length + 1);
-  g_variant_unref(inner);
-  g_variant_unref(boxed);
-  g_variant_unref(reply);
+  sd_bus_message_unref(reply);
+  sd_bus_error_free(&error);
   return PLAINROOT_SETTINGS_RESULT_OK;
+}
+
+static plainroot_settings_result_v1 set_string_property(
+    plainroot_settings_client *client, const char *property, const char *value,
+    char *error_buffer, size_t error_buffer_size) {
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  sd_bus_message *request = NULL;
+  sd_bus_message *reply = NULL;
+  int result;
+  if (client == NULL || property == NULL || value == NULL)
+    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
+  result = new_method_message(client, PROPERTIES_INTERFACE, "Set", &request);
+  if (result >= 0)
+    result = sd_bus_message_append(request, "ss", INTERFACE_NAME, property);
+  if (result >= 0)
+    result = sd_bus_message_open_container(request, SD_BUS_TYPE_VARIANT, "s");
+  if (result >= 0) result = sd_bus_message_append(request, "s", value);
+  if (result >= 0) result = sd_bus_message_close_container(request);
+  if (result < 0) {
+    sd_bus_message_unref(request);
+    set_error(error_buffer, error_buffer_size, NULL, NULL, result);
+    return result_from_error(result, NULL);
+  }
+  result = call_request(client, request, GET_TIMEOUT_USEC, &error, &reply);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped =
+        finish_call(result, &error, error_buffer, error_buffer_size);
+    sd_bus_error_free(&error);
+    return mapped;
+  }
+  sd_bus_message_unref(reply);
+  sd_bus_error_free(&error);
+  return PLAINROOT_SETTINGS_RESULT_OK;
+}
+
+static void bus_source_finalize(GSource *source) {
+  bus_source *watch = (bus_source *)source;
+  client_unref(watch->client);
+}
+
+static GIOCondition poll_events_to_glib(int events) {
+  GIOCondition condition = G_IO_ERR | G_IO_HUP | G_IO_NVAL;
+  if ((events & POLLIN) != 0) condition |= G_IO_IN;
+  if ((events & POLLOUT) != 0) condition |= G_IO_OUT;
+  if ((events & POLLPRI) != 0) condition |= G_IO_PRI;
+  return condition;
+}
+
+static gboolean bus_source_prepare(GSource *source, gint *timeout_milliseconds) {
+  bus_source *watch = (bus_source *)source;
+  plainroot_settings_client *client = watch->client;
+  uint64_t deadline = UINT64_MAX;
+  int events;
+  int result;
+  *timeout_milliseconds = -1;
+  watch->deadline_usec = -1;
+  g_mutex_lock(&client->mutex);
+  if (client->destroying || client->bus_failed || client->bus == NULL) {
+    g_mutex_unlock(&client->mutex);
+    return TRUE;
+  }
+  events = sd_bus_get_events(client->bus);
+  if (events >= 0) result = sd_bus_get_timeout(client->bus, &deadline);
+  else result = events;
+  if (events < 0 || result < 0) {
+    client->bus_failed = TRUE;
+    g_mutex_unlock(&client->mutex);
+    return TRUE;
+  }
+  g_source_modify_unix_fd(source, watch->fd_tag,
+                          poll_events_to_glib(events));
+  g_mutex_unlock(&client->mutex);
+  if (deadline != UINT64_MAX) {
+    const gint64 now = g_get_monotonic_time();
+    watch->deadline_usec = deadline > G_MAXINT64 ? G_MAXINT64 : (gint64)deadline;
+    if (watch->deadline_usec <= now) return TRUE;
+    const uint64_t remaining = (uint64_t)(watch->deadline_usec - now);
+    const uint64_t milliseconds = (remaining + 999U) / 1000U;
+    *timeout_milliseconds = milliseconds > G_MAXINT
+        ? G_MAXINT : (gint)milliseconds;
+  }
+  return FALSE;
+}
+
+static gboolean bus_source_check(GSource *source) {
+  bus_source *watch = (bus_source *)source;
+  const GIOCondition condition =
+      g_source_query_unix_fd(source, watch->fd_tag);
+  if ((condition & (G_IO_IN | G_IO_OUT | G_IO_PRI | G_IO_ERR | G_IO_HUP |
+                    G_IO_NVAL)) != 0)
+    return TRUE;
+  return watch->deadline_usec >= 0 &&
+         g_get_monotonic_time() >= watch->deadline_usec;
+}
+
+static int process_bus_locked(plainroot_settings_client *client) {
+  int result;
+  if (client->destroying || client->bus_failed || client->bus == NULL)
+    return -ENOTCONN;
+  do {
+    result = sd_bus_process(client->bus, NULL);
+  } while (result > 0 || result == -EINTR);
+  if (result < 0) client->bus_failed = TRUE;
+  return result;
+}
+
+static gboolean bus_source_dispatch(GSource *source, GSourceFunc callback,
+                                    gpointer user_data) {
+  bus_source *watch = (bus_source *)source;
+  plainroot_settings_client *client = watch->client;
+  int result;
+  (void)callback;
+  (void)user_data;
+  g_mutex_lock(&client->mutex);
+  result = process_bus_locked(client);
+  g_mutex_unlock(&client->mutex);
+  return result >= 0;
+}
+
+static GSourceFuncs bus_source_functions = {
+  .prepare = bus_source_prepare,
+  .check = bus_source_check,
+  .dispatch = bus_source_dispatch,
+  .finalize = bus_source_finalize,
+};
+
+static int selection_changed(sd_bus_message *message, void *user_data,
+                             sd_bus_error *error) {
+  plainroot_settings_client *client = user_data;
+  const char *changed_interface = NULL;
+  const char *active_theme = NULL;
+  const char *color_scheme = NULL;
+  const char *default_output = NULL;
+  int result;
+  (void)error;
+  result = sd_bus_message_read(message, "s", &changed_interface);
+  if (result <= 0 || changed_interface == NULL ||
+      strcmp(changed_interface, INTERFACE_NAME) != 0)
+    return 0;
+  result = sd_bus_message_enter_container(message, SD_BUS_TYPE_ARRAY,
+                                          "{sv}");
+  if (result <= 0) return 0;
+  while ((result = sd_bus_message_enter_container(
+              message, SD_BUS_TYPE_DICT_ENTRY, "sv")) > 0) {
+    const char *name = NULL;
+    const char *value = NULL;
+    char type = 0;
+    const char *contents = NULL;
+    if (sd_bus_message_read(message, "s", &name) <= 0 || name == NULL) {
+      (void)sd_bus_message_skip(message, "v");
+    } else if (sd_bus_message_peek_type(message, &type, &contents) > 0 &&
+               type == SD_BUS_TYPE_VARIANT && contents != NULL &&
+               strcmp(contents, "s") == 0 &&
+               sd_bus_message_enter_container(message, SD_BUS_TYPE_VARIANT,
+                                               "s") > 0) {
+      if (sd_bus_message_read(message, "s", &value) > 0 && value != NULL) {
+        if (strcmp(name, "ActiveTheme") == 0) active_theme = value;
+        else if (strcmp(name, "ColorScheme") == 0) color_scheme = value;
+        else if (strcmp(name, "DefaultOutput") == 0) default_output = value;
+      }
+      (void)sd_bus_message_exit_container(message);
+    } else {
+      (void)sd_bus_message_skip(message, "v");
+    }
+    (void)sd_bus_message_exit_container(message);
+  }
+  (void)sd_bus_message_exit_container(message);
+  if (active_theme != NULL)
+    queue_notification(client, NOTIFICATION_SELECTION,
+                       PLAINROOT_SETTINGS_KEY_ACTIVE_THEME, active_theme, NULL);
+  if (color_scheme != NULL)
+    queue_notification(client, NOTIFICATION_SELECTION,
+                       PLAINROOT_SETTINGS_KEY_COLOR_SCHEME, color_scheme, NULL);
+  if (default_output != NULL)
+    queue_notification(client, NOTIFICATION_SELECTION,
+                       PLAINROOT_SETTINGS_KEY_DEFAULT_OUTPUT, default_output,
+                       NULL);
+  return 0;
+}
+
+static int wallpaper_changed(sd_bus_message *message, void *user_data,
+                             sd_bus_error *error) {
+  plainroot_settings_client *client = user_data;
+  const char *output_name = NULL;
+  const char *path = NULL;
+  (void)error;
+  if (sd_bus_message_read(message, "ss", &output_name, &path) > 0 &&
+      output_name != NULL && path != NULL)
+    queue_notification(client, NOTIFICATION_WALLPAPER,
+                       PLAINROOT_SETTINGS_KEY_ACTIVE_THEME, output_name, path);
+  return 0;
 }
 
 plainroot_settings_client *plainroot_settings_client_create_v1(
@@ -153,31 +470,89 @@ plainroot_settings_client *plainroot_settings_client_create_v1(
 plainroot_settings_client *plainroot_settings_client_create_with_result_v1(
     char *error_buffer, size_t error_buffer_size,
     plainroot_settings_result_v1 *result) {
-  GError *error = NULL;
-  plainroot_settings_client *client = g_new0(plainroot_settings_client, 1);
+  plainroot_settings_client *client = calloc(1, sizeof(*client));
+  bus_source *watch;
+  int bus_fd;
+  int connection_result;
   if (result != NULL) *result = PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR;
-  client->connection = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &error);
-  if (client->connection == NULL) {
-    set_error(error_buffer, error_buffer_size, error->message);
-    if (result != NULL) *result = result_from_error(error);
-    g_clear_error(&error);
-    g_free(client);
+  if (client == NULL) {
+    set_error(error_buffer, error_buffer_size, NULL, "out of memory", 0);
     return NULL;
   }
+  g_mutex_init(&client->mutex);
+  g_atomic_ref_count_init(&client->references);
+  client->owner_thread = g_thread_self();
+  connection_result = sd_bus_open_user(&client->bus);
+  if (connection_result < 0) {
+    set_error(error_buffer, error_buffer_size, NULL, NULL, connection_result);
+    if (result != NULL)
+      *result = result_from_error(connection_result, NULL);
+    client_unref(client);
+    return NULL;
+  }
+  connection_result = sd_bus_set_method_call_timeout(client->bus,
+                                                     GET_TIMEOUT_USEC);
+  if (connection_result < 0) {
+    set_error(error_buffer, error_buffer_size, NULL, NULL, connection_result);
+    if (result != NULL)
+      *result = result_from_error(connection_result, NULL);
+    client_unref(client);
+    return NULL;
+  }
+  connection_result = sd_bus_set_exit_on_disconnect(client->bus, 0);
+  if (connection_result < 0) {
+    set_error(error_buffer, error_buffer_size, NULL, NULL, connection_result);
+    if (result != NULL)
+      *result = result_from_error(connection_result, NULL);
+    client_unref(client);
+    return NULL;
+  }
+  bus_fd = sd_bus_get_fd(client->bus);
+  if (bus_fd < 0) {
+    set_error(error_buffer, error_buffer_size, NULL, NULL, bus_fd);
+    if (result != NULL) *result = result_from_error(bus_fd, NULL);
+    client_unref(client);
+    return NULL;
+  }
+  watch = (bus_source *)g_source_new(&bus_source_functions, sizeof(*watch));
+  if (watch == NULL) {
+    set_error(error_buffer, error_buffer_size, NULL,
+              "unable to allocate session-bus source", 0);
+    client_unref(client);
+    return NULL;
+  }
+  client_ref(client);
+  watch->client = client;
+  watch->deadline_usec = -1;
+  watch->fd_tag = g_source_add_unix_fd(
+      (GSource *)watch, bus_fd, G_IO_IN | G_IO_ERR | G_IO_HUP | G_IO_NVAL);
+  g_source_set_name((GSource *)watch, "plainroot-settings-client-sd-bus");
+  if (g_source_attach((GSource *)watch, g_main_context_default()) == 0) {
+    g_source_destroy((GSource *)watch);
+    g_source_unref((GSource *)watch);
+    set_error(error_buffer, error_buffer_size, NULL,
+              "unable to attach session-bus source to the default context", 0);
+    client_unref(client);
+    return NULL;
+  }
+  client->bus_source = (GSource *)watch;
   if (result != NULL) *result = PLAINROOT_SETTINGS_RESULT_OK;
   return client;
 }
 
 void plainroot_settings_client_destroy(plainroot_settings_client *client) {
+  GSource *source;
   if (client == NULL) return;
-  if (client->selection_subscription != 0)
-    g_dbus_connection_signal_unsubscribe(client->connection,
-                                         client->selection_subscription);
-  if (client->wallpaper_subscription != 0)
-    g_dbus_connection_signal_unsubscribe(client->connection,
-                                         client->wallpaper_subscription);
-  g_clear_object(&client->connection);
-  g_free(client);
+  g_mutex_lock(&client->mutex);
+  client->destroying = TRUE;
+  source = client->bus_source;
+  client->bus_source = NULL;
+  g_mutex_unlock(&client->mutex);
+  if (source != NULL) {
+    g_source_destroy(source);
+    g_source_unref(source);
+  }
+  client_unref(client);
 }
 
 plainroot_settings_result_v1
@@ -187,40 +562,46 @@ plainroot_settings_client_get_selection_snapshot_v1(
     char *color_scheme, size_t color_scheme_size,
     char *default_output, size_t default_output_size,
     char *error_buffer, size_t error_buffer_size) {
-  GError *error = NULL;
-  GVariant *reply;
-  const char *theme;
-  const char *scheme;
-  const char *output;
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  sd_bus_message *reply = NULL;
+  const char *theme = NULL;
+  const char *scheme = NULL;
+  const char *output = NULL;
+  int result;
   if (client == NULL || active_theme == NULL || active_theme_size == 0 ||
       color_scheme == NULL || color_scheme_size == 0 ||
       default_output == NULL || default_output_size == 0)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-
-  reply = g_dbus_connection_call_sync(
-      client->connection, BUS_NAME, OBJECT_PATH, INTERFACE_NAME,
-      "GetSelectionSnapshot", NULL, G_VARIANT_TYPE("(sss)"),
-      G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &error);
-  if (reply == NULL) {
-    set_error(error_buffer, error_buffer_size, error->message);
-    plainroot_settings_result_v1 result = result_from_error(error);
-    g_clear_error(&error);
-    return result;
+  result = call_method(client, INTERFACE_NAME, "GetSelectionSnapshot",
+                       GET_TIMEOUT_USEC, &error, &reply, NULL);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped =
+        finish_call(result, &error, error_buffer, error_buffer_size);
+    sd_bus_error_free(&error);
+    return mapped;
   }
-
-  g_variant_get(reply, "(&s&s&s)", &theme, &scheme, &output);
+  result = sd_bus_message_read(reply, "sss", &theme, &scheme, &output);
+  if (result <= 0 || theme == NULL || scheme == NULL || output == NULL) {
+    set_error(error_buffer, error_buffer_size, NULL,
+              "settings snapshot reply was malformed", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
+    return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+  }
   if (strlen(theme) + 1 > active_theme_size ||
       strlen(scheme) + 1 > color_scheme_size ||
       strlen(output) + 1 > default_output_size) {
-    set_error(error_buffer, error_buffer_size,
-              "settings snapshot does not fit the destination buffers");
-    g_variant_unref(reply);
+    set_error(error_buffer, error_buffer_size, NULL,
+              "settings snapshot does not fit the destination buffers", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
     return PLAINROOT_SETTINGS_RESULT_BUFFER_TOO_SMALL;
   }
   memcpy(active_theme, theme, strlen(theme) + 1);
   memcpy(color_scheme, scheme, strlen(scheme) + 1);
   memcpy(default_output, output, strlen(output) + 1);
-  g_variant_unref(reply);
+  sd_bus_message_unref(reply);
+  sd_bus_error_free(&error);
   return PLAINROOT_SETTINGS_RESULT_OK;
 }
 
@@ -232,42 +613,52 @@ plainroot_settings_client_get_appearance_snapshot_v1(
     char *color_scheme, size_t color_scheme_size,
     char *wallpaper_path, size_t wallpaper_path_size,
     char *error_buffer, size_t error_buffer_size) {
-  GError *error = NULL;
-  GVariant *reply;
-  const char *active;
-  const char *gtk;
-  const char *scheme;
-  const char *wallpaper;
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  sd_bus_message *reply = NULL;
+  const char *active = NULL;
+  const char *gtk = NULL;
+  const char *scheme = NULL;
+  const char *wallpaper = NULL;
+  int result;
   if (client == NULL || output_name == NULL || active_theme == NULL ||
       active_theme_size == 0 || gtk_theme == NULL || gtk_theme_size == 0 ||
       color_scheme == NULL || color_scheme_size == 0 || wallpaper_path == NULL ||
       wallpaper_path_size == 0)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  reply = g_dbus_connection_call_sync(
-      client->connection, BUS_NAME, OBJECT_PATH, INTERFACE_NAME,
-      "GetAppearanceSnapshot", g_variant_new("(s)", output_name),
-      G_VARIANT_TYPE("(ssss)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &error);
-  if (reply == NULL) {
-    set_error(error_buffer, error_buffer_size, error->message);
-    plainroot_settings_result_v1 result = result_from_error(error);
-    g_clear_error(&error);
-    return result;
+  result = call_method(client, INTERFACE_NAME, "GetAppearanceSnapshot",
+                       GET_TIMEOUT_USEC, &error, &reply, "s", output_name);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped =
+        finish_call(result, &error, error_buffer, error_buffer_size);
+    sd_bus_error_free(&error);
+    return mapped;
   }
-  g_variant_get(reply, "(&s&s&s&s)", &active, &gtk, &scheme, &wallpaper);
+  result = sd_bus_message_read(reply, "ssss", &active, &gtk, &scheme,
+                               &wallpaper);
+  if (result <= 0 || active == NULL || gtk == NULL || scheme == NULL ||
+      wallpaper == NULL) {
+    set_error(error_buffer, error_buffer_size, NULL,
+              "appearance snapshot reply was malformed", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
+    return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+  }
   if (strlen(active) + 1 > active_theme_size ||
       strlen(gtk) + 1 > gtk_theme_size ||
       strlen(scheme) + 1 > color_scheme_size ||
       strlen(wallpaper) + 1 > wallpaper_path_size) {
-    set_error(error_buffer, error_buffer_size,
-              "appearance snapshot does not fit the destination buffers");
-    g_variant_unref(reply);
+    set_error(error_buffer, error_buffer_size, NULL,
+              "appearance snapshot does not fit the destination buffers", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
     return PLAINROOT_SETTINGS_RESULT_BUFFER_TOO_SMALL;
   }
   memcpy(active_theme, active, strlen(active) + 1);
   memcpy(gtk_theme, gtk, strlen(gtk) + 1);
   memcpy(color_scheme, scheme, strlen(scheme) + 1);
   memcpy(wallpaper_path, wallpaper, strlen(wallpaper) + 1);
-  g_variant_unref(reply);
+  sd_bus_message_unref(reply);
+  sd_bus_error_free(&error);
   return PLAINROOT_SETTINGS_RESULT_OK;
 }
 
@@ -280,29 +671,29 @@ plainroot_settings_client_apply_appearance_v1(
     const char *color_scheme, const char *output_name,
     const char *wallpaper_path,
     char *error_buffer, size_t error_buffer_size) {
-  GError *error = NULL;
-  GVariant *reply;
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  sd_bus_message *reply = NULL;
+  int result;
   if (client == NULL || expected_active_theme == NULL ||
       expected_gtk_theme == NULL || expected_color_scheme == NULL ||
       expected_wallpaper_path == NULL || active_theme == NULL ||
       gtk_theme == NULL || color_scheme == NULL || output_name == NULL ||
       wallpaper_path == NULL)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  reply = g_dbus_connection_call_sync(
-      client->connection, BUS_NAME, OBJECT_PATH, INTERFACE_NAME,
-      "ApplyAppearance",
-      g_variant_new("(sssssssss)", expected_active_theme,
-                    expected_gtk_theme, expected_color_scheme,
-                    expected_wallpaper_path, active_theme, gtk_theme,
-                    color_scheme, output_name, wallpaper_path),
-      NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &error);
-  if (reply == NULL) {
-    set_error(error_buffer, error_buffer_size, error->message);
-    plainroot_settings_result_v1 result = result_from_error(error);
-    g_clear_error(&error);
-    return result;
+  result = call_method(client, INTERFACE_NAME, "ApplyAppearance",
+                       APPLY_TIMEOUT_USEC, &error, &reply, "sssssssss",
+                       expected_active_theme, expected_gtk_theme,
+                       expected_color_scheme, expected_wallpaper_path,
+                       active_theme, gtk_theme, color_scheme, output_name,
+                       wallpaper_path);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped =
+        finish_call(result, &error, error_buffer, error_buffer_size);
+    sd_bus_error_free(&error);
+    return mapped;
   }
-  g_variant_unref(reply);
+  sd_bus_message_unref(reply);
+  sd_bus_error_free(&error);
   return PLAINROOT_SETTINGS_RESULT_OK;
 }
 
@@ -358,32 +749,40 @@ plainroot_settings_result_v1 plainroot_settings_client_set_default_output_v1(
 plainroot_settings_result_v1 plainroot_settings_client_get_wallpaper_for_output_v1(
     plainroot_settings_client *client, const char *output_name, char *value,
     size_t value_size, char *error_buffer, size_t error_buffer_size) {
-  GError *error = NULL;
-  GVariant *reply;
-  const char *path;
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  sd_bus_message *reply = NULL;
+  const char *path = NULL;
+  int result;
   if (client == NULL || output_name == NULL || *output_name == '\0' ||
       value == NULL || value_size == 0)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  reply = g_dbus_connection_call_sync(
-      client->connection, BUS_NAME, OBJECT_PATH, INTERFACE_NAME,
-      "GetWallpaperForOutput", g_variant_new("(s)", output_name),
-      G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &error);
-  if (reply == NULL) {
-    set_error(error_buffer, error_buffer_size, error->message);
-    plainroot_settings_result_v1 result = result_from_error(error);
-    g_clear_error(&error);
-    return result;
+  result = call_method(client, INTERFACE_NAME, "GetWallpaperForOutput",
+                       GET_TIMEOUT_USEC, &error, &reply, "s", output_name);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped =
+        finish_call(result, &error, error_buffer, error_buffer_size);
+    sd_bus_error_free(&error);
+    return mapped;
   }
-  g_variant_get(reply, "(&s)", &path);
+  result = sd_bus_message_read(reply, "s", &path);
+  if (result <= 0 || path == NULL) {
+    set_error(error_buffer, error_buffer_size, NULL,
+              "wallpaper reply was malformed", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
+    return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+  }
   const size_t length = strlen(path);
   if (length + 1 > value_size) {
-    set_error(error_buffer, error_buffer_size,
-              "wallpaper path does not fit the destination buffer");
-    g_variant_unref(reply);
+    set_error(error_buffer, error_buffer_size, NULL,
+              "wallpaper path does not fit the destination buffer", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
     return PLAINROOT_SETTINGS_RESULT_BUFFER_TOO_SMALL;
   }
   memcpy(value, path, length + 1);
-  g_variant_unref(reply);
+  sd_bus_message_unref(reply);
+  sd_bus_error_free(&error);
   return PLAINROOT_SETTINGS_RESULT_OK;
 }
 
@@ -391,119 +790,126 @@ plainroot_settings_result_v1 plainroot_settings_client_set_wallpaper_for_output_
     plainroot_settings_client *client, const char *output_name,
     const char *wallpaper_path, char *error_buffer,
     size_t error_buffer_size) {
-  GError *error = NULL;
-  GVariant *reply;
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  sd_bus_message *reply = NULL;
+  int result;
   if (client == NULL || output_name == NULL || *output_name == '\0' ||
       wallpaper_path == NULL)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  reply = g_dbus_connection_call_sync(
-      client->connection, BUS_NAME, OBJECT_PATH, INTERFACE_NAME,
-      "SetWallpaperForOutput", g_variant_new("(ss)", output_name,
-                                              wallpaper_path),
-      NULL, G_DBUS_CALL_FLAGS_NONE, 3000, NULL, &error);
-  if (reply == NULL) {
-    set_error(error_buffer, error_buffer_size, error->message);
-    plainroot_settings_result_v1 result = result_from_error(error);
-    g_clear_error(&error);
-    return result;
+  result = call_method(client, INTERFACE_NAME, "SetWallpaperForOutput",
+                       GET_TIMEOUT_USEC, &error, &reply, "ss", output_name,
+                       wallpaper_path);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped =
+        finish_call(result, &error, error_buffer, error_buffer_size);
+    sd_bus_error_free(&error);
+    return mapped;
   }
-  g_variant_unref(reply);
+  sd_bus_message_unref(reply);
+  sd_bus_error_free(&error);
   return PLAINROOT_SETTINGS_RESULT_OK;
-}
-
-static void wallpaper_changed(GDBusConnection *connection,
-                              const char *sender_name,
-                              const char *object_path,
-                              const char *interface_name,
-                              const char *signal_name,
-                              GVariant *parameters, gpointer user_data) {
-  plainroot_settings_client *client = user_data;
-  const char *output_name;
-  const char *path;
-  (void)connection;
-  (void)sender_name;
-  (void)object_path;
-  (void)interface_name;
-  (void)signal_name;
-  g_variant_get(parameters, "(&s&s)", &output_name, &path);
-  if (client->wallpaper_callback != NULL)
-    client->wallpaper_callback(client->wallpaper_user_data, output_name, path);
-}
-
-static void selection_changed(GDBusConnection *connection,
-                              const char *sender_name,
-                              const char *object_path,
-                              const char *interface_name,
-                              const char *signal_name,
-                              GVariant *parameters, gpointer user_data) {
-  plainroot_settings_client *client = user_data;
-  const char *changed_interface;
-  GVariant *changed;
-  GVariant *invalidated;
-  const char *value = NULL;
-  (void)connection;
-  (void)sender_name;
-  (void)object_path;
-  (void)interface_name;
-  (void)signal_name;
-  g_variant_get(parameters, "(&s@a{sv}@as)", &changed_interface, &changed,
-                &invalidated);
-  if (g_strcmp0(changed_interface, INTERFACE_NAME) == 0 &&
-      client->selection_callback != NULL) {
-    if (g_variant_lookup(changed, "ActiveTheme", "&s", &value))
-      client->selection_callback(client->selection_user_data,
-                                 PLAINROOT_SETTINGS_KEY_ACTIVE_THEME, value);
-    if (g_variant_lookup(changed, "ColorScheme", "&s", &value))
-      client->selection_callback(client->selection_user_data,
-                                 PLAINROOT_SETTINGS_KEY_COLOR_SCHEME, value);
-    if (g_variant_lookup(changed, "DefaultOutput", "&s", &value))
-      client->selection_callback(client->selection_user_data,
-                                 PLAINROOT_SETTINGS_KEY_DEFAULT_OUTPUT, value);
-  }
-  g_variant_unref(changed);
-  g_variant_unref(invalidated);
 }
 
 plainroot_settings_result_v1 plainroot_settings_client_subscribe_changes_v1(
     plainroot_settings_client *client,
     plainroot_settings_changed_fn callback, void *user_data) {
+  static const char match[] =
+      "type='signal',sender='org.plainroot.Settingsd',"
+      "interface='org.freedesktop.DBus.Properties',"
+      "member='PropertiesChanged',path='/org/plainroot/Settingsd'";
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  int result;
   if (client == NULL || callback == NULL)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  if (client->selection_subscription != 0)
-    g_dbus_connection_signal_unsubscribe(client->connection,
-                                         client->selection_subscription);
+  g_mutex_lock(&client->mutex);
+  if (client->destroying || client->bus_failed || client->bus == NULL) {
+    g_mutex_unlock(&client->mutex);
+    return PLAINROOT_SETTINGS_RESULT_SERVICE_UNAVAILABLE;
+  }
+  sd_bus_slot_unref(client->selection_slot);
+  client->selection_slot = NULL;
   client->selection_callback = callback;
   client->selection_user_data = user_data;
-  client->selection_subscription = g_dbus_connection_signal_subscribe(
-      client->connection, BUS_NAME, "org.freedesktop.DBus.Properties",
-      "PropertiesChanged", OBJECT_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
-      selection_changed, client, NULL);
-  return client->selection_subscription == 0
-      ? PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR
-      : PLAINROOT_SETTINGS_RESULT_OK;
+  result = sd_bus_add_match(client->bus, &client->selection_slot, match,
+                            selection_changed, client);
+  g_mutex_unlock(&client->mutex);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped = result_from_error(result, &error);
+    sd_bus_error_free(&error);
+    return mapped == PLAINROOT_SETTINGS_RESULT_BUS_ERROR
+        ? PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR : mapped;
+  }
+  return PLAINROOT_SETTINGS_RESULT_OK;
 }
 
 plainroot_settings_result_v1
 plainroot_settings_client_subscribe_wallpaper_changes_v1(
     plainroot_settings_client *client,
     plainroot_settings_wallpaper_changed_fn callback, void *user_data) {
+  static const char match[] =
+      "type='signal',sender='org.plainroot.Settingsd',"
+      "interface='org.plainroot.Settingsd',"
+      "member='WallpaperForOutputChanged',path='/org/plainroot/Settingsd'";
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  int result;
   if (client == NULL || callback == NULL)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  if (client->wallpaper_subscription != 0)
-    g_dbus_connection_signal_unsubscribe(client->connection,
-                                         client->wallpaper_subscription);
+  g_mutex_lock(&client->mutex);
+  if (client->destroying || client->bus_failed || client->bus == NULL) {
+    g_mutex_unlock(&client->mutex);
+    return PLAINROOT_SETTINGS_RESULT_SERVICE_UNAVAILABLE;
+  }
+  sd_bus_slot_unref(client->wallpaper_slot);
+  client->wallpaper_slot = NULL;
   client->wallpaper_callback = callback;
   client->wallpaper_user_data = user_data;
-  client->wallpaper_subscription = g_dbus_connection_signal_subscribe(
-      client->connection, BUS_NAME, INTERFACE_NAME,
-      "WallpaperForOutputChanged", OBJECT_PATH, NULL,
-      G_DBUS_SIGNAL_FLAGS_NONE, wallpaper_changed, client, NULL);
-  return client->wallpaper_subscription == 0
-      ? PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR
-      : PLAINROOT_SETTINGS_RESULT_OK;
+  result = sd_bus_add_match(client->bus, &client->wallpaper_slot, match,
+                            wallpaper_changed, client);
+  g_mutex_unlock(&client->mutex);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped = result_from_error(result, &error);
+    sd_bus_error_free(&error);
+    return mapped == PLAINROOT_SETTINGS_RESULT_BUS_ERROR
+        ? PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR : mapped;
+  }
+  return PLAINROOT_SETTINGS_RESULT_OK;
 }
 
 void plainroot_settings_client_dispatch_v1(plainroot_settings_client *client) {
-  if (client == NULL) return;
-  while (g_main_context_iteration(NULL, FALSE)) {}
+  if (client == NULL || client->owner_thread != g_thread_self()) return;
+  client_ref(client);
+  g_mutex_lock(&client->mutex);
+  if (!client->destroying && !client->bus_failed)
+    (void)process_bus_locked(client);
+  g_mutex_unlock(&client->mutex);
+  for (;;) {
+    notification *item;
+    plainroot_settings_changed_fn selection_callback = NULL;
+    void *selection_user_data = NULL;
+    plainroot_settings_wallpaper_changed_fn wallpaper_callback = NULL;
+    void *wallpaper_user_data = NULL;
+    g_mutex_lock(&client->mutex);
+    if (client->destroying || client->notifications_head == NULL) {
+      g_mutex_unlock(&client->mutex);
+      break;
+    }
+    item = client->notifications_head;
+    client->notifications_head = item->next;
+    if (client->notifications_head == NULL)
+      client->notifications_tail = NULL;
+    if (item->type == NOTIFICATION_SELECTION) {
+      selection_callback = client->selection_callback;
+      selection_user_data = client->selection_user_data;
+    } else {
+      wallpaper_callback = client->wallpaper_callback;
+      wallpaper_user_data = client->wallpaper_user_data;
+    }
+    g_mutex_unlock(&client->mutex);
+    if (selection_callback != NULL)
+      selection_callback(selection_user_data, item->key, item->first);
+    else if (wallpaper_callback != NULL)
+      wallpaper_callback(wallpaper_user_data, item->first, item->second);
+    free_notification(item);
+  }
+  client_unref(client);
 }

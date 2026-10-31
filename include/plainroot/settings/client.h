@@ -144,7 +144,12 @@ PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
 plainroot_settings_client_subscribe_wallpaper_changes_v1(
     plainroot_settings_client *client,
     plainroot_settings_wallpaper_changed_fn callback, void *user_data);
-/* Dispatch queued D-Bus notifications on the calling thread. */
+/* Dispatch queued D-Bus notifications on the thread that created the client.
+ * The client watches its sd-bus descriptor on the default GLib main context,
+ * which wakes integrated event loops. Signal handlers only enqueue values;
+ * consumer callbacks run here. Synchronous calls and subscription changes
+ * serialize access and may be made from multiple threads. Do not overlap
+ * destruction with other calls using the handle. */
 PLAINROOT_SETTINGS_CLIENT_API void
 plainroot_settings_client_dispatch_v1(plainroot_settings_client *client);
 
