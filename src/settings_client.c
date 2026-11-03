@@ -51,6 +51,7 @@ typedef struct bus_source {
   GSource source;
   plainroot_settings_client *client;
   gpointer fd_tag;
+  GIOCondition poll_events;
   gint64 deadline_usec;
 } bus_source;
 
@@ -337,8 +338,11 @@ static gboolean bus_source_prepare(GSource *source, gint *timeout_milliseconds) 
     g_mutex_unlock(&client->mutex);
     return TRUE;
   }
-  g_source_modify_unix_fd(source, watch->fd_tag,
-                          poll_events_to_glib(events));
+  const GIOCondition poll_events = poll_events_to_glib(events);
+  if (poll_events != watch->poll_events) {
+    g_source_modify_unix_fd(source, watch->fd_tag, poll_events);
+    watch->poll_events = poll_events;
+  }
   g_mutex_unlock(&client->mutex);
   if (deadline != UINT64_MAX) {
     const gint64 now = g_get_monotonic_time();
@@ -523,9 +527,10 @@ plainroot_settings_client *plainroot_settings_client_create_with_result_v1(
   }
   client_ref(client);
   watch->client = client;
+  watch->poll_events = G_IO_IN | G_IO_ERR | G_IO_HUP | G_IO_NVAL;
   watch->deadline_usec = -1;
   watch->fd_tag = g_source_add_unix_fd(
-      (GSource *)watch, bus_fd, G_IO_IN | G_IO_ERR | G_IO_HUP | G_IO_NVAL);
+      (GSource *)watch, bus_fd, watch->poll_events);
   g_source_set_name((GSource *)watch, "plainroot-settings-client-sd-bus");
   if (g_source_attach((GSource *)watch, g_main_context_default()) == 0) {
     g_source_destroy((GSource *)watch);
