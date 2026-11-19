@@ -21,6 +21,7 @@ typedef enum notification_type {
   NOTIFICATION_SELECTION,
   NOTIFICATION_WALLPAPER,
   NOTIFICATION_WALLPAPER_STATE,
+  NOTIFICATION_VISUALIZER_STATE,
 } notification_type;
 
 typedef struct notification {
@@ -37,6 +38,7 @@ struct plainroot_settings_client {
   sd_bus_slot *selection_slot;
   sd_bus_slot *wallpaper_slot;
   sd_bus_slot *wallpaper_state_slot;
+  sd_bus_slot *visualizer_state_slot;
   GSource *bus_source;
   GMutex mutex;
   gatomicrefcount references;
@@ -49,6 +51,8 @@ struct plainroot_settings_client {
   void *wallpaper_user_data;
   plainroot_settings_wallpaper_state_changed_fn wallpaper_state_callback;
   void *wallpaper_state_user_data;
+  plainroot_settings_visualizer_state_changed_fn visualizer_state_callback;
+  void *visualizer_state_user_data;
   notification *notifications_head;
   notification *notifications_tail;
 };
@@ -144,6 +148,7 @@ static void client_unref(plainroot_settings_client *client) {
   sd_bus_slot_unref(client->selection_slot);
   sd_bus_slot_unref(client->wallpaper_slot);
   sd_bus_slot_unref(client->wallpaper_state_slot);
+  sd_bus_slot_unref(client->visualizer_state_slot);
   if (client->bus != NULL) {
     sd_bus_close(client->bus);
     sd_bus_unref(client->bus);
@@ -484,6 +489,18 @@ static int wallpaper_state_changed(sd_bus_message *message, void *user_data,
       output_name != NULL)
     queue_notification(client, NOTIFICATION_WALLPAPER_STATE,
                        PLAINROOT_SETTINGS_KEY_ACTIVE_THEME, output_name, NULL,
+                       revision);
+  return 0;
+}
+
+static int visualizer_state_changed(sd_bus_message *message, void *user_data,
+                                    sd_bus_error *error) {
+  plainroot_settings_client *client = user_data;
+  uint64_t revision = 0;
+  (void)error;
+  if (sd_bus_message_read(message, "t", &revision) > 0)
+    queue_notification(client, NOTIFICATION_VISUALIZER_STATE,
+                       PLAINROOT_SETTINGS_KEY_ACTIVE_THEME, NULL, NULL,
                        revision);
   return 0;
 }
@@ -986,6 +1003,214 @@ plainroot_settings_client_apply_wallpaper_state_v1(
   return PLAINROOT_SETTINGS_RESULT_OK;
 }
 
+static gboolean valid_visualizer_color(const char *value) {
+  if (value == NULL || value[0] == '\0') return value != NULL;
+  if (strlen(value) != 7 || value[0] != '#') return FALSE;
+  for (size_t index = 1; index < 7; ++index)
+    if (!g_ascii_isxdigit(value[index])) return FALSE;
+  return TRUE;
+}
+
+static gboolean valid_visualizer_name(const char *value, gboolean allow_empty) {
+  if (value == NULL || (!allow_empty && value[0] == '\0') ||
+      strlen(value) > 255 || !g_utf8_validate(value, -1, NULL))
+    return FALSE;
+  for (const char *cursor = value; *cursor != '\0';
+       cursor = g_utf8_next_char(cursor))
+    if (g_unichar_iscntrl(g_utf8_get_char(cursor))) return FALSE;
+  return TRUE;
+}
+
+static gboolean valid_visualizer_state_value(
+    const plainroot_settings_visualizer_state_v1 *state,
+    const char *output_name, const char *source_node_name,
+    const char *accent_color) {
+  if (state == NULL || state->enabled > 1 ||
+      state->source_kind >
+          PLAINROOT_SETTINGS_VISUALIZER_SOURCE_OUTPUT_MONITOR_NODE ||
+      state->view > PLAINROOT_SETTINGS_VISUALIZER_VIEW_SPECTRUM_WAVES ||
+      !isfinite(state->gain) || state->gain < 0.0 || state->gain > 10.0 ||
+      state->bar_count < 1 || state->bar_count > 1024 ||
+      !valid_visualizer_name(output_name, TRUE) ||
+      !valid_visualizer_name(source_node_name,
+          state->source_kind ==
+              PLAINROOT_SETTINGS_VISUALIZER_SOURCE_DEFAULT_OUTPUT_MONITOR) ||
+      !valid_visualizer_color(accent_color))
+    return FALSE;
+  return state->source_kind !=
+             PLAINROOT_SETTINGS_VISUALIZER_SOURCE_DEFAULT_OUTPUT_MONITOR ||
+         source_node_name[0] == '\0';
+}
+
+plainroot_settings_result_v1
+plainroot_settings_client_get_visualizer_state_v1(
+    plainroot_settings_client *client,
+    plainroot_settings_visualizer_state_v1 *state,
+    char *output_name, size_t output_name_size,
+    char *source_node_name, size_t source_node_name_size,
+    char *accent_color, size_t accent_color_size,
+    char *error_buffer, size_t error_buffer_size) {
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  sd_bus_message *reply = NULL;
+  const char *output = NULL;
+  const char *source_node = NULL;
+  const char *accent = NULL;
+  uint64_t revision = 0;
+  uint32_t source_kind = 0;
+  uint32_t view = 0;
+  uint32_t bar_count = 0;
+  int enabled = 0;
+  double gain = 0.0;
+  int result;
+  if (client == NULL || state == NULL || state->struct_size < sizeof(*state) ||
+      output_name == NULL || output_name_size == 0 ||
+      source_node_name == NULL || source_node_name_size == 0 ||
+      accent_color == NULL || accent_color_size == 0)
+    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
+  result = call_method(client, INTERFACE_NAME, "GetVisualizerState",
+                       GET_TIMEOUT_USEC, &error, &reply, NULL);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped =
+        finish_call(result, &error, error_buffer, error_buffer_size);
+    sd_bus_error_free(&error);
+    return mapped;
+  }
+  result = sd_bus_message_read(reply, "tbsusudsu", &revision, &enabled,
+                               &output, &source_kind, &source_node, &view,
+                               &gain, &accent, &bar_count);
+  if (result <= 0 || output == NULL || source_node == NULL || accent == NULL) {
+    set_error(error_buffer, error_buffer_size, NULL,
+              "visualizer state reply was malformed", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
+    return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+  }
+  plainroot_settings_visualizer_state_v1 updated = {
+      .struct_size = sizeof(updated),
+      .update_mask = PLAINROOT_SETTINGS_VISUALIZER_FIELD_ALL,
+      .enabled = enabled < 0 ? UINT32_MAX : (uint32_t)enabled,
+      .source_kind = source_kind,
+      .view = view,
+      .bar_count = bar_count,
+      .revision = revision,
+      .gain = gain,
+  };
+  if ((enabled != 0 && enabled != 1) ||
+      !valid_visualizer_state_value(&updated, output, source_node, accent)) {
+    set_error(error_buffer, error_buffer_size, NULL,
+              "visualizer state reply violated its schema", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
+    return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+  }
+  const size_t output_length = strlen(output);
+  const size_t source_node_length = strlen(source_node);
+  const size_t accent_length = strlen(accent);
+  if (output_length + 1 > output_name_size ||
+      source_node_length + 1 > source_node_name_size ||
+      accent_length + 1 > accent_color_size) {
+    set_error(error_buffer, error_buffer_size, NULL,
+              "visualizer state strings do not fit the destination buffers", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
+    return PLAINROOT_SETTINGS_RESULT_BUFFER_TOO_SMALL;
+  }
+  memcpy(output_name, output, output_length + 1);
+  memcpy(source_node_name, source_node, source_node_length + 1);
+  memcpy(accent_color, accent, accent_length + 1);
+  *state = updated;
+  sd_bus_message_unref(reply);
+  sd_bus_error_free(&error);
+  return PLAINROOT_SETTINGS_RESULT_OK;
+}
+
+plainroot_settings_result_v1
+plainroot_settings_client_apply_visualizer_state_v1(
+    plainroot_settings_client *client,
+    const plainroot_settings_visualizer_state_v1 *state,
+    const char *output_name, const char *source_node_name,
+    const char *accent_color, uint64_t *new_revision,
+    char *error_buffer, size_t error_buffer_size) {
+  const uint32_t all_fields = PLAINROOT_SETTINGS_VISUALIZER_FIELD_ALL;
+  const uint32_t mask = state == NULL ? 0 : state->update_mask;
+  if (client == NULL || state == NULL || state->struct_size < sizeof(*state) ||
+      state->reserved != 0 || mask == 0 || (mask & ~all_fields) != 0)
+    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
+
+  const char *output_arg = (mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_OUTPUT)
+      ? output_name : "";
+  const char *source_node_arg =
+      (mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_SOURCE)
+          ? source_node_name : "";
+  const char *accent_arg =
+      (mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_ACCENT_COLOR)
+          ? accent_color : "";
+  plainroot_settings_visualizer_state_v1 selected = *state;
+  if ((mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_ENABLED) == 0)
+    selected.enabled = 0;
+  if ((mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_SOURCE) == 0)
+    selected.source_kind =
+        PLAINROOT_SETTINGS_VISUALIZER_SOURCE_DEFAULT_OUTPUT_MONITOR;
+  if ((mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_VIEW) == 0)
+    selected.view = PLAINROOT_SETTINGS_VISUALIZER_VIEW_BARS;
+  if ((mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_GAIN) == 0)
+    selected.gain = 1.0;
+  if ((mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_BAR_COUNT) == 0)
+    selected.bar_count = 24;
+  if (((mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_ENABLED) != 0 &&
+       selected.enabled > 1) ||
+      ((mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_OUTPUT) != 0 &&
+       !valid_visualizer_name(output_arg, TRUE)) ||
+      ((mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_SOURCE) != 0 &&
+       (selected.source_kind >
+            PLAINROOT_SETTINGS_VISUALIZER_SOURCE_OUTPUT_MONITOR_NODE ||
+        !valid_visualizer_name(source_node_arg,
+            selected.source_kind ==
+                PLAINROOT_SETTINGS_VISUALIZER_SOURCE_DEFAULT_OUTPUT_MONITOR) ||
+        (selected.source_kind ==
+             PLAINROOT_SETTINGS_VISUALIZER_SOURCE_DEFAULT_OUTPUT_MONITOR &&
+         source_node_arg[0] != '\0'))) ||
+      ((mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_VIEW) != 0 &&
+       selected.view > PLAINROOT_SETTINGS_VISUALIZER_VIEW_SPECTRUM_WAVES) ||
+      ((mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_GAIN) != 0 &&
+       (!isfinite(selected.gain) || selected.gain < 0.0 ||
+        selected.gain > 10.0)) ||
+      ((mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_ACCENT_COLOR) != 0 &&
+       !valid_visualizer_color(accent_arg)) ||
+      ((mask & PLAINROOT_SETTINGS_VISUALIZER_FIELD_BAR_COUNT) != 0 &&
+       (selected.bar_count < 1 || selected.bar_count > 1024)))
+    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
+
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  sd_bus_message *reply = NULL;
+  uint64_t resulting_revision = 0;
+  int result = call_method(client, INTERFACE_NAME, "ApplyVisualizerState",
+                           APPLY_TIMEOUT_USEC, &error, &reply,
+                           "tubsusudsu", state->revision, mask,
+                           (int)selected.enabled, output_arg,
+                           selected.source_kind, source_node_arg,
+                           selected.view, selected.gain, accent_arg,
+                           selected.bar_count);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped =
+        finish_call(result, &error, error_buffer, error_buffer_size);
+    sd_bus_error_free(&error);
+    return mapped;
+  }
+  result = sd_bus_message_read(reply, "t", &resulting_revision);
+  if (result <= 0) {
+    set_error(error_buffer, error_buffer_size, NULL,
+              "visualizer state apply reply was malformed", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
+    return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+  }
+  if (new_revision != NULL) *new_revision = resulting_revision;
+  sd_bus_message_unref(reply);
+  sd_bus_error_free(&error);
+  return PLAINROOT_SETTINGS_RESULT_OK;
+}
+
 plainroot_settings_result_v1 plainroot_settings_client_subscribe_changes_v1(
     plainroot_settings_client *client,
     plainroot_settings_changed_fn callback, void *user_data) {
@@ -1085,6 +1310,40 @@ plainroot_settings_client_subscribe_wallpaper_state_changes_v1(
   return PLAINROOT_SETTINGS_RESULT_OK;
 }
 
+plainroot_settings_result_v1
+plainroot_settings_client_subscribe_visualizer_state_changes_v1(
+    plainroot_settings_client *client,
+    plainroot_settings_visualizer_state_changed_fn callback,
+    void *user_data) {
+  static const char match[] =
+      "type='signal',sender='org.plainroot.Settingsd',"
+      "interface='org.plainroot.Settingsd',"
+      "member='VisualizerStateChanged',path='/org/plainroot/Settingsd'";
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  int result;
+  if (client == NULL || callback == NULL)
+    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
+  g_mutex_lock(&client->mutex);
+  if (client->destroying || client->bus_failed || client->bus == NULL) {
+    g_mutex_unlock(&client->mutex);
+    return PLAINROOT_SETTINGS_RESULT_SERVICE_UNAVAILABLE;
+  }
+  sd_bus_slot_unref(client->visualizer_state_slot);
+  client->visualizer_state_slot = NULL;
+  client->visualizer_state_callback = callback;
+  client->visualizer_state_user_data = user_data;
+  result = sd_bus_add_match(client->bus, &client->visualizer_state_slot, match,
+                            visualizer_state_changed, client);
+  g_mutex_unlock(&client->mutex);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped = result_from_error(result, &error);
+    sd_bus_error_free(&error);
+    return mapped == PLAINROOT_SETTINGS_RESULT_BUS_ERROR
+        ? PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR : mapped;
+  }
+  return PLAINROOT_SETTINGS_RESULT_OK;
+}
+
 void plainroot_settings_client_dispatch_v1(plainroot_settings_client *client) {
   if (client == NULL || client->owner_thread != g_thread_self()) return;
   client_ref(client);
@@ -1100,6 +1359,8 @@ void plainroot_settings_client_dispatch_v1(plainroot_settings_client *client) {
     void *wallpaper_user_data = NULL;
     plainroot_settings_wallpaper_state_changed_fn wallpaper_state_callback = NULL;
     void *wallpaper_state_user_data = NULL;
+    plainroot_settings_visualizer_state_changed_fn visualizer_state_callback = NULL;
+    void *visualizer_state_user_data = NULL;
     g_mutex_lock(&client->mutex);
     if (client->destroying || client->notifications_head == NULL) {
       g_mutex_unlock(&client->mutex);
@@ -1115,9 +1376,12 @@ void plainroot_settings_client_dispatch_v1(plainroot_settings_client *client) {
     } else if (item->type == NOTIFICATION_WALLPAPER) {
       wallpaper_callback = client->wallpaper_callback;
       wallpaper_user_data = client->wallpaper_user_data;
-    } else {
+    } else if (item->type == NOTIFICATION_WALLPAPER_STATE) {
       wallpaper_state_callback = client->wallpaper_state_callback;
       wallpaper_state_user_data = client->wallpaper_state_user_data;
+    } else {
+      visualizer_state_callback = client->visualizer_state_callback;
+      visualizer_state_user_data = client->visualizer_state_user_data;
     }
     g_mutex_unlock(&client->mutex);
     if (selection_callback != NULL)
@@ -1127,6 +1391,8 @@ void plainroot_settings_client_dispatch_v1(plainroot_settings_client *client) {
     else if (wallpaper_state_callback != NULL)
       wallpaper_state_callback(wallpaper_state_user_data, item->first,
                                item->revision);
+    else if (visualizer_state_callback != NULL)
+      visualizer_state_callback(visualizer_state_user_data, item->revision);
     free_notification(item);
   }
   client_unref(client);

@@ -47,6 +47,8 @@ typedef void (*plainroot_settings_wallpaper_changed_fn)(
     void *user_data, const char *output_name, const char *wallpaper_path);
 typedef void (*plainroot_settings_wallpaper_state_changed_fn)(
     void *user_data, const char *output_name, uint64_t revision);
+typedef void (*plainroot_settings_visualizer_state_changed_fn)(
+    void *user_data, uint64_t revision);
 typedef void (*plainroot_settings_changed_fn)(
     void *user_data, plainroot_settings_key_v1 key, const char *value);
 
@@ -64,6 +66,48 @@ typedef struct plainroot_settings_wallpaper_state_v1 {
   uint64_t revision;
   double audio_gain;
 } plainroot_settings_wallpaper_state_v1;
+
+typedef enum plainroot_settings_visualizer_source_v1 {
+  PLAINROOT_SETTINGS_VISUALIZER_SOURCE_DEFAULT_OUTPUT_MONITOR = 0,
+  PLAINROOT_SETTINGS_VISUALIZER_SOURCE_INPUT_NODE = 1,
+  PLAINROOT_SETTINGS_VISUALIZER_SOURCE_OUTPUT_MONITOR_NODE = 2,
+} plainroot_settings_visualizer_source_v1;
+
+typedef enum plainroot_settings_visualizer_view_v1 {
+  PLAINROOT_SETTINGS_VISUALIZER_VIEW_BARS = 0,
+  PLAINROOT_SETTINGS_VISUALIZER_VIEW_WAVE = 1,
+  PLAINROOT_SETTINGS_VISUALIZER_VIEW_WAVE_LINE = 2,
+  PLAINROOT_SETTINGS_VISUALIZER_VIEW_SPECTRUM_WAVES = 3,
+} plainroot_settings_visualizer_view_v1;
+
+typedef enum plainroot_settings_visualizer_field_v1 {
+  PLAINROOT_SETTINGS_VISUALIZER_FIELD_ENABLED = 1u << 0,
+  PLAINROOT_SETTINGS_VISUALIZER_FIELD_OUTPUT = 1u << 1,
+  PLAINROOT_SETTINGS_VISUALIZER_FIELD_SOURCE = 1u << 2,
+  PLAINROOT_SETTINGS_VISUALIZER_FIELD_VIEW = 1u << 3,
+  PLAINROOT_SETTINGS_VISUALIZER_FIELD_GAIN = 1u << 4,
+  PLAINROOT_SETTINGS_VISUALIZER_FIELD_ACCENT_COLOR = 1u << 5,
+  PLAINROOT_SETTINGS_VISUALIZER_FIELD_BAR_COUNT = 1u << 6,
+  PLAINROOT_SETTINGS_VISUALIZER_FIELD_ALL = (1u << 7) - 1u,
+} plainroot_settings_visualizer_field_v1;
+
+/* Session-global overlay preferences. Strings are supplied separately to
+ * get/apply so callers can choose their storage and buffer sizes. Set
+ * struct_size before get/apply. On apply, update_mask selects fields to write;
+ * revision is the expected revision from get. Gain is finite in [0, 10],
+ * bar_count is in [1, 1024], and empty output/accent strings select the
+ * current default output/theme accent. */
+typedef struct plainroot_settings_visualizer_state_v1 {
+  uint32_t struct_size;
+  uint32_t update_mask;
+  uint32_t enabled;
+  uint32_t source_kind;
+  uint32_t view;
+  uint32_t bar_count;
+  uint32_t reserved;
+  uint64_t revision;
+  double gain;
+} plainroot_settings_visualizer_state_v1;
 
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_client *
 plainroot_settings_client_create_v1(char *error_buffer,
@@ -176,6 +220,22 @@ plainroot_settings_client_apply_wallpaper_state_v1(
     char *error_buffer, size_t error_buffer_size);
 
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
+plainroot_settings_client_get_visualizer_state_v1(
+    plainroot_settings_client *client,
+    plainroot_settings_visualizer_state_v1 *state,
+    char *output_name, size_t output_name_size,
+    char *source_node_name, size_t source_node_name_size,
+    char *accent_color, size_t accent_color_size,
+    char *error_buffer, size_t error_buffer_size);
+PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
+plainroot_settings_client_apply_visualizer_state_v1(
+    plainroot_settings_client *client,
+    const plainroot_settings_visualizer_state_v1 *state,
+    const char *output_name, const char *source_node_name,
+    const char *accent_color, uint64_t *new_revision,
+    char *error_buffer, size_t error_buffer_size);
+
+PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
 plainroot_settings_client_subscribe_changes_v1(
     plainroot_settings_client *client, plainroot_settings_changed_fn callback,
     void *user_data);
@@ -187,6 +247,11 @@ PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
 plainroot_settings_client_subscribe_wallpaper_state_changes_v1(
     plainroot_settings_client *client,
     plainroot_settings_wallpaper_state_changed_fn callback,
+    void *user_data);
+PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
+plainroot_settings_client_subscribe_visualizer_state_changes_v1(
+    plainroot_settings_client *client,
+    plainroot_settings_visualizer_state_changed_fn callback,
     void *user_data);
 /* Dispatch queued D-Bus notifications on the thread that created the client.
  * The client watches its sd-bus descriptor on the default GLib main context,

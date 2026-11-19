@@ -46,6 +46,17 @@ codes distinguish invalid arguments, unavailable service, timeout, permission
 denial, storage failure, conflicts, and other operation errors. The older
 `BUS_ERROR` value remains for unclassified transport failures.
 
+The session-global visualizer preference snapshot is read with
+`plainroot_settings_client_get_visualizer_state_v1` and updated with
+`plainroot_settings_client_apply_visualizer_state_v1`. Apply uses a field mask
+and expected revision, so concurrent edits report a conflict instead of
+silently replacing each other. Source selection stores a source kind and
+stable PipeWire `node.name`; an empty node is valid only for the default-output
+monitor source. Empty output and accent-color values follow the current
+default output and active theme. The state-change subscription reports the
+new revision; consumers re-read the snapshot. This API stores preferences
+only, not audio samples or render state.
+
 Wallpaper state getters require the caller to set `state->struct_size` to at
 least `sizeof(plainroot_settings_wallpaper_state_v1)`. String results are
 copied into caller-owned buffers and leave the state and buffers untouched if
