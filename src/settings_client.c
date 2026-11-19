@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <glib.h>
+#include <math.h>
 #include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -19,6 +20,7 @@
 typedef enum notification_type {
   NOTIFICATION_SELECTION,
   NOTIFICATION_WALLPAPER,
+  NOTIFICATION_WALLPAPER_STATE,
 } notification_type;
 
 typedef struct notification {
@@ -26,6 +28,7 @@ typedef struct notification {
   plainroot_settings_key_v1 key;
   char *first;
   char *second;
+  uint64_t revision;
   struct notification *next;
 } notification;
 
@@ -33,6 +36,7 @@ struct plainroot_settings_client {
   sd_bus *bus;
   sd_bus_slot *selection_slot;
   sd_bus_slot *wallpaper_slot;
+  sd_bus_slot *wallpaper_state_slot;
   GSource *bus_source;
   GMutex mutex;
   gatomicrefcount references;
@@ -43,6 +47,8 @@ struct plainroot_settings_client {
   void *selection_user_data;
   plainroot_settings_wallpaper_changed_fn wallpaper_callback;
   void *wallpaper_user_data;
+  plainroot_settings_wallpaper_state_changed_fn wallpaper_state_callback;
+  void *wallpaper_state_user_data;
   notification *notifications_head;
   notification *notifications_tail;
 };
@@ -137,6 +143,7 @@ static void client_unref(plainroot_settings_client *client) {
   }
   sd_bus_slot_unref(client->selection_slot);
   sd_bus_slot_unref(client->wallpaper_slot);
+  sd_bus_slot_unref(client->wallpaper_state_slot);
   if (client->bus != NULL) {
     sd_bus_close(client->bus);
     sd_bus_unref(client->bus);
@@ -149,11 +156,13 @@ static void client_unref(plainroot_settings_client *client) {
 static void queue_notification(plainroot_settings_client *client,
                                notification_type type,
                                plainroot_settings_key_v1 key,
-                               const char *first, const char *second) {
+                               const char *first, const char *second,
+                               uint64_t revision) {
   notification *item = calloc(1, sizeof(*item));
   if (item == NULL) return;
   item->type = type;
   item->key = key;
+  item->revision = revision;
   item->first = copy_string(first == NULL ? "" : first);
   if (second != NULL) item->second = copy_string(second);
   if (item->first == NULL || (second != NULL && item->second == NULL)) {
@@ -441,14 +450,14 @@ static int selection_changed(sd_bus_message *message, void *user_data,
   (void)sd_bus_message_exit_container(message);
   if (active_theme != NULL)
     queue_notification(client, NOTIFICATION_SELECTION,
-                       PLAINROOT_SETTINGS_KEY_ACTIVE_THEME, active_theme, NULL);
+                       PLAINROOT_SETTINGS_KEY_ACTIVE_THEME, active_theme, NULL, 0);
   if (color_scheme != NULL)
     queue_notification(client, NOTIFICATION_SELECTION,
-                       PLAINROOT_SETTINGS_KEY_COLOR_SCHEME, color_scheme, NULL);
+                       PLAINROOT_SETTINGS_KEY_COLOR_SCHEME, color_scheme, NULL, 0);
   if (default_output != NULL)
     queue_notification(client, NOTIFICATION_SELECTION,
                        PLAINROOT_SETTINGS_KEY_DEFAULT_OUTPUT, default_output,
-                       NULL);
+                       NULL, 0);
   return 0;
 }
 
@@ -461,7 +470,21 @@ static int wallpaper_changed(sd_bus_message *message, void *user_data,
   if (sd_bus_message_read(message, "ss", &output_name, &path) > 0 &&
       output_name != NULL && path != NULL)
     queue_notification(client, NOTIFICATION_WALLPAPER,
-                       PLAINROOT_SETTINGS_KEY_ACTIVE_THEME, output_name, path);
+                       PLAINROOT_SETTINGS_KEY_ACTIVE_THEME, output_name, path, 0);
+  return 0;
+}
+
+static int wallpaper_state_changed(sd_bus_message *message, void *user_data,
+                                   sd_bus_error *error) {
+  plainroot_settings_client *client = user_data;
+  const char *output_name = NULL;
+  uint64_t revision = 0;
+  (void)error;
+  if (sd_bus_message_read(message, "st", &output_name, &revision) > 0 &&
+      output_name != NULL)
+    queue_notification(client, NOTIFICATION_WALLPAPER_STATE,
+                       PLAINROOT_SETTINGS_KEY_ACTIVE_THEME, output_name, NULL,
+                       revision);
   return 0;
 }
 
@@ -815,6 +838,154 @@ plainroot_settings_result_v1 plainroot_settings_client_set_wallpaper_for_output_
   return PLAINROOT_SETTINGS_RESULT_OK;
 }
 
+static gboolean valid_solid_color(const char *color) {
+  if (color == NULL || strlen(color) != 7 || color[0] != '#') return FALSE;
+  for (size_t index = 1; index < 7; ++index)
+    if (!g_ascii_isxdigit(color[index])) return FALSE;
+  return TRUE;
+}
+
+static gboolean valid_wallpaper_state_value(
+    const plainroot_settings_wallpaper_state_v1 *state,
+    const char *image_path, const char *solid_color) {
+  if (state == NULL || state->assignment_kind >
+          PLAINROOT_SETTINGS_WALLPAPER_SOLID ||
+      state->audio_reactive_enabled > 1 || !isfinite(state->audio_gain) ||
+      state->audio_gain < 0.0 || state->audio_gain > 10.0 ||
+      image_path == NULL || solid_color == NULL)
+    return FALSE;
+  if (state->assignment_kind == PLAINROOT_SETTINGS_WALLPAPER_NONE)
+    return image_path[0] == '\0' && solid_color[0] == '\0';
+  if (state->assignment_kind == PLAINROOT_SETTINGS_WALLPAPER_IMAGE)
+    return image_path[0] != '\0' && g_path_is_absolute(image_path) &&
+           solid_color[0] == '\0';
+  return image_path[0] == '\0' && valid_solid_color(solid_color);
+}
+
+static gboolean valid_wallpaper_state_input(
+    const plainroot_settings_wallpaper_state_v1 *state,
+    const char *image_path, const char *solid_color) {
+  if (state == NULL || state->struct_size < sizeof(*state) ||
+      state->reserved != 0 ||
+      !valid_wallpaper_state_value(state, image_path, solid_color))
+    return FALSE;
+  return TRUE;
+}
+
+plainroot_settings_result_v1
+plainroot_settings_client_get_wallpaper_state_v1(
+    plainroot_settings_client *client, const char *output_name,
+    plainroot_settings_wallpaper_state_v1 *state,
+    char *image_path, size_t image_path_size,
+    char *solid_color, size_t solid_color_size,
+    char *error_buffer, size_t error_buffer_size) {
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  sd_bus_message *reply = NULL;
+  const char *path = NULL;
+  const char *color = NULL;
+  uint64_t revision = 0;
+  uint32_t assignment_kind = 0;
+  int audio_reactive_enabled = 0;
+  double audio_gain = 1.0;
+  int result;
+  if (client == NULL || output_name == NULL || output_name[0] == '\0' ||
+      state == NULL || state->struct_size < sizeof(*state) ||
+      image_path == NULL || image_path_size == 0 || solid_color == NULL ||
+      solid_color_size == 0)
+    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
+  result = call_method(client, INTERFACE_NAME, "GetWallpaperState",
+                       GET_TIMEOUT_USEC, &error, &reply, "s", output_name);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped =
+        finish_call(result, &error, error_buffer, error_buffer_size);
+    sd_bus_error_free(&error);
+    return mapped;
+  }
+  result = sd_bus_message_read(reply, "tubdss", &revision,
+                               &assignment_kind, &audio_reactive_enabled,
+                               &audio_gain, &path, &color);
+  if (result <= 0 || path == NULL || color == NULL ||
+      assignment_kind > PLAINROOT_SETTINGS_WALLPAPER_SOLID ||
+      !isfinite(audio_gain) || audio_gain < 0.0 || audio_gain > 10.0 ||
+      (audio_reactive_enabled != 0 && audio_reactive_enabled != 1)) {
+    set_error(error_buffer, error_buffer_size, NULL,
+              "wallpaper state reply was malformed", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
+    return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+  }
+  const size_t path_length = strlen(path);
+  const size_t color_length = strlen(color);
+  if (path_length + 1 > image_path_size ||
+      color_length + 1 > solid_color_size) {
+    set_error(error_buffer, error_buffer_size, NULL,
+              "wallpaper state strings do not fit the destination buffers", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
+    return PLAINROOT_SETTINGS_RESULT_BUFFER_TOO_SMALL;
+  }
+  plainroot_settings_wallpaper_state_v1 updated = {
+      .struct_size = sizeof(updated),
+      .assignment_kind = assignment_kind,
+      .audio_reactive_enabled = (uint32_t)audio_reactive_enabled,
+      .revision = revision,
+      .audio_gain = audio_gain,
+  };
+  if (!valid_wallpaper_state_value(&updated, path, color)) {
+    set_error(error_buffer, error_buffer_size, NULL,
+              "wallpaper state reply had inconsistent assignment fields", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
+    return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+  }
+  memcpy(image_path, path, path_length + 1);
+  memcpy(solid_color, color, color_length + 1);
+  *state = updated;
+  sd_bus_message_unref(reply);
+  sd_bus_error_free(&error);
+  return PLAINROOT_SETTINGS_RESULT_OK;
+}
+
+plainroot_settings_result_v1
+plainroot_settings_client_apply_wallpaper_state_v1(
+    plainroot_settings_client *client, const char *output_name,
+    const plainroot_settings_wallpaper_state_v1 *state,
+    const char *image_path, const char *solid_color,
+    uint64_t *new_revision,
+    char *error_buffer, size_t error_buffer_size) {
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  sd_bus_message *reply = NULL;
+  uint64_t resulting_revision = 0;
+  int result;
+  if (client == NULL || output_name == NULL || output_name[0] == '\0' ||
+      !valid_wallpaper_state_input(state, image_path, solid_color))
+    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
+  result = call_method(client, INTERFACE_NAME, "ApplyWallpaperState",
+                       APPLY_TIMEOUT_USEC, &error, &reply,
+                       "stubdss", output_name, state->revision,
+                       state->assignment_kind,
+                       (int)state->audio_reactive_enabled, state->audio_gain,
+                       image_path, solid_color);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped =
+        finish_call(result, &error, error_buffer, error_buffer_size);
+    sd_bus_error_free(&error);
+    return mapped;
+  }
+  result = sd_bus_message_read(reply, "t", &resulting_revision);
+  if (result <= 0) {
+    set_error(error_buffer, error_buffer_size, NULL,
+              "wallpaper state apply reply was malformed", 0);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
+    return PLAINROOT_SETTINGS_RESULT_BUS_ERROR;
+  }
+  if (new_revision != NULL) *new_revision = resulting_revision;
+  sd_bus_message_unref(reply);
+  sd_bus_error_free(&error);
+  return PLAINROOT_SETTINGS_RESULT_OK;
+}
+
 plainroot_settings_result_v1 plainroot_settings_client_subscribe_changes_v1(
     plainroot_settings_client *client,
     plainroot_settings_changed_fn callback, void *user_data) {
@@ -880,6 +1051,40 @@ plainroot_settings_client_subscribe_wallpaper_changes_v1(
   return PLAINROOT_SETTINGS_RESULT_OK;
 }
 
+plainroot_settings_result_v1
+plainroot_settings_client_subscribe_wallpaper_state_changes_v1(
+    plainroot_settings_client *client,
+    plainroot_settings_wallpaper_state_changed_fn callback,
+    void *user_data) {
+  static const char match[] =
+      "type='signal',sender='org.plainroot.Settingsd',"
+      "interface='org.plainroot.Settingsd',"
+      "member='WallpaperStateChanged',path='/org/plainroot/Settingsd'";
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  int result;
+  if (client == NULL || callback == NULL)
+    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
+  g_mutex_lock(&client->mutex);
+  if (client->destroying || client->bus_failed || client->bus == NULL) {
+    g_mutex_unlock(&client->mutex);
+    return PLAINROOT_SETTINGS_RESULT_SERVICE_UNAVAILABLE;
+  }
+  sd_bus_slot_unref(client->wallpaper_state_slot);
+  client->wallpaper_state_slot = NULL;
+  client->wallpaper_state_callback = callback;
+  client->wallpaper_state_user_data = user_data;
+  result = sd_bus_add_match(client->bus, &client->wallpaper_state_slot, match,
+                            wallpaper_state_changed, client);
+  g_mutex_unlock(&client->mutex);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped = result_from_error(result, &error);
+    sd_bus_error_free(&error);
+    return mapped == PLAINROOT_SETTINGS_RESULT_BUS_ERROR
+        ? PLAINROOT_SETTINGS_RESULT_OPERATION_ERROR : mapped;
+  }
+  return PLAINROOT_SETTINGS_RESULT_OK;
+}
+
 void plainroot_settings_client_dispatch_v1(plainroot_settings_client *client) {
   if (client == NULL || client->owner_thread != g_thread_self()) return;
   client_ref(client);
@@ -893,6 +1098,8 @@ void plainroot_settings_client_dispatch_v1(plainroot_settings_client *client) {
     void *selection_user_data = NULL;
     plainroot_settings_wallpaper_changed_fn wallpaper_callback = NULL;
     void *wallpaper_user_data = NULL;
+    plainroot_settings_wallpaper_state_changed_fn wallpaper_state_callback = NULL;
+    void *wallpaper_state_user_data = NULL;
     g_mutex_lock(&client->mutex);
     if (client->destroying || client->notifications_head == NULL) {
       g_mutex_unlock(&client->mutex);
@@ -905,15 +1112,21 @@ void plainroot_settings_client_dispatch_v1(plainroot_settings_client *client) {
     if (item->type == NOTIFICATION_SELECTION) {
       selection_callback = client->selection_callback;
       selection_user_data = client->selection_user_data;
-    } else {
+    } else if (item->type == NOTIFICATION_WALLPAPER) {
       wallpaper_callback = client->wallpaper_callback;
       wallpaper_user_data = client->wallpaper_user_data;
+    } else {
+      wallpaper_state_callback = client->wallpaper_state_callback;
+      wallpaper_state_user_data = client->wallpaper_state_user_data;
     }
     g_mutex_unlock(&client->mutex);
     if (selection_callback != NULL)
       selection_callback(selection_user_data, item->key, item->first);
     else if (wallpaper_callback != NULL)
       wallpaper_callback(wallpaper_user_data, item->first, item->second);
+    else if (wallpaper_state_callback != NULL)
+      wallpaper_state_callback(wallpaper_state_user_data, item->first,
+                               item->revision);
     free_notification(item);
   }
   client_unref(client);

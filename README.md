@@ -3,12 +3,21 @@
 Typed C client for persistent session settings provided by
 `plainroot-settingsd`. It exposes active theme selection, color scheme
 selection, a persistent default output, per-output wallpaper lookup and
-update, plus wallpaper-change and settings-change notifications. Consumers
-should depend on this library instead of issuing D-Bus calls directly.
+updates, typed wallpaper snapshots, and settings-change notifications.
+Consumers should depend on this library instead of issuing D-Bus calls
+directly.
 
 Per-output wallpaper keys use stable Wayland output names such as `eDP-1`.
-They are distinct from connection-local output IDs. An empty wallpaper path
-clears an assignment so wallpaperd can return to its Lua configuration.
+They are distinct from connection-local output IDs. The legacy path-only API
+remains available; an empty path clears its image assignment. New consumers
+can use `plainroot_settings_client_get_wallpaper_state_v1` and
+`plainroot_settings_client_apply_wallpaper_state_v1` to distinguish an
+unassigned output, an image, and an explicit `#RRGGBB` color. The typed state
+also carries the wallpaper brightness-reactivity flag and gain, independently
+of any visualizer preferences. Apply uses the snapshot revision for conflict
+detection and returns the committed revision. The settings service emits a
+revision notification after a successful change; consumers re-read the full
+snapshot when notified.
 The client uses libsystemd sd-bus for session-bus IPC and GLib only to attach
 the sd-bus descriptor to the default main context. It does not depend on GIO.
 The descriptor source tracks sd-bus poll events and deadlines so it wakes
@@ -36,6 +45,13 @@ apply captures the newer state and represents a new explicit request. Result
 codes distinguish invalid arguments, unavailable service, timeout, permission
 denial, storage failure, conflicts, and other operation errors. The older
 `BUS_ERROR` value remains for unclassified transport failures.
+
+Wallpaper state getters require the caller to set `state->struct_size` to at
+least `sizeof(plainroot_settings_wallpaper_state_v1)`. String results are
+copied into caller-owned buffers and leave the state and buffers untouched if
+the reply is malformed or either buffer is too small. The gain is finite and
+in the inclusive range 0–10. The client does not store image bytes or resolve
+source labels.
 
 ## Build
 

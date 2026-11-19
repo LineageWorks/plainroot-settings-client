@@ -45,8 +45,25 @@ typedef enum plainroot_settings_key_v1 {
 
 typedef void (*plainroot_settings_wallpaper_changed_fn)(
     void *user_data, const char *output_name, const char *wallpaper_path);
+typedef void (*plainroot_settings_wallpaper_state_changed_fn)(
+    void *user_data, const char *output_name, uint64_t revision);
 typedef void (*plainroot_settings_changed_fn)(
     void *user_data, plainroot_settings_key_v1 key, const char *value);
+
+typedef enum plainroot_settings_wallpaper_assignment_v1 {
+  PLAINROOT_SETTINGS_WALLPAPER_NONE = 0,
+  PLAINROOT_SETTINGS_WALLPAPER_IMAGE = 1,
+  PLAINROOT_SETTINGS_WALLPAPER_SOLID = 2,
+} plainroot_settings_wallpaper_assignment_v1;
+
+typedef struct plainroot_settings_wallpaper_state_v1 {
+  uint32_t struct_size;
+  uint32_t assignment_kind;
+  uint32_t audio_reactive_enabled;
+  uint32_t reserved;
+  uint64_t revision;
+  double audio_gain;
+} plainroot_settings_wallpaper_state_v1;
 
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_client *
 plainroot_settings_client_create_v1(char *error_buffer,
@@ -136,6 +153,28 @@ plainroot_settings_client_set_wallpaper_for_output_v1(
     const char *wallpaper_path, char *error_buffer,
     size_t error_buffer_size);
 
+/* The typed per-output snapshot distinguishes an unassigned output, an image,
+ * and an explicit solid color. A missing legacy kind is inferred from the
+ * path-only WallpaperOutput value. On get, set state->struct_size before the
+ * call; image_path and solid_color are always written as NUL-terminated
+ * strings. On apply, state->revision is the expected revision returned by get.
+ * The service increments it atomically on change and returns the resulting
+ * revision through new_revision. Gain is finite and in [0, 10]. */
+PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
+plainroot_settings_client_get_wallpaper_state_v1(
+    plainroot_settings_client *client, const char *output_name,
+    plainroot_settings_wallpaper_state_v1 *state,
+    char *image_path, size_t image_path_size,
+    char *solid_color, size_t solid_color_size,
+    char *error_buffer, size_t error_buffer_size);
+PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
+plainroot_settings_client_apply_wallpaper_state_v1(
+    plainroot_settings_client *client, const char *output_name,
+    const plainroot_settings_wallpaper_state_v1 *state,
+    const char *image_path, const char *solid_color,
+    uint64_t *new_revision,
+    char *error_buffer, size_t error_buffer_size);
+
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
 plainroot_settings_client_subscribe_changes_v1(
     plainroot_settings_client *client, plainroot_settings_changed_fn callback,
@@ -144,6 +183,11 @@ PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
 plainroot_settings_client_subscribe_wallpaper_changes_v1(
     plainroot_settings_client *client,
     plainroot_settings_wallpaper_changed_fn callback, void *user_data);
+PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
+plainroot_settings_client_subscribe_wallpaper_state_changes_v1(
+    plainroot_settings_client *client,
+    plainroot_settings_wallpaper_state_changed_fn callback,
+    void *user_data);
 /* Dispatch queued D-Bus notifications on the thread that created the client.
  * The client watches its sd-bus descriptor on the default GLib main context,
  * which wakes integrated event loops. Signal handlers only enqueue values;
