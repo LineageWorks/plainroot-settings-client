@@ -181,57 +181,28 @@ static void queue_notification(plainroot_settings_client *client,
   client->notifications_tail = item;
 }
 
-static int new_method_message(plainroot_settings_client *client,
+/* The caller holds the mutex until all request and reply references are
+ * released. Messages themselves hold references to their sd_bus. */
+static int call_method_locked(plainroot_settings_client *client,
                               const char *interface, const char *method,
-                              sd_bus_message **message) {
-  int result;
-  if (client == NULL || interface == NULL || method == NULL ||
-      message == NULL)
-    return -EINVAL;
-  *message = NULL;
-  g_mutex_lock(&client->mutex);
-  if (client->destroying || client->bus_failed || client->bus == NULL)
-    result = -ENOTCONN;
-  else
-    result = sd_bus_message_new_method_call(client->bus, message, BUS_NAME,
-                                            OBJECT_PATH, interface, method);
-  g_mutex_unlock(&client->mutex);
-  return result;
-}
-
-static int call_request(plainroot_settings_client *client,
-                        sd_bus_message *request, uint64_t timeout_usec,
-                        sd_bus_error *error, sd_bus_message **reply) {
-  int result;
-  if (reply != NULL) *reply = NULL;
-  g_mutex_lock(&client->mutex);
-  if (client->destroying || client->bus_failed || client->bus == NULL)
-    result = -ENOTCONN;
-  else
-    result = sd_bus_call(client->bus, request, timeout_usec, error, reply);
-  g_mutex_unlock(&client->mutex);
-  sd_bus_message_unref(request);
-  return result;
-}
-
-static int call_method(plainroot_settings_client *client,
-                       const char *interface, const char *method,
-                       uint64_t timeout_usec, sd_bus_error *error,
-                       sd_bus_message **reply, const char *types, ...) {
+                              uint64_t timeout_usec, sd_bus_error *error,
+                              sd_bus_message **reply, const char *types, ...) {
   sd_bus_message *request = NULL;
-  int result = new_method_message(client, interface, method, &request);
+  if (client->destroying || client->bus_failed || client->bus == NULL)
+    return -ENOTCONN;
+  int result = sd_bus_message_new_method_call(client->bus, &request, BUS_NAME,
+                                              OBJECT_PATH, interface, method);
   if (result < 0) return result;
   if (types != NULL && types[0] != '\0') {
     va_list arguments;
     va_start(arguments, types);
     result = sd_bus_message_appendv(request, types, arguments);
     va_end(arguments);
-    if (result < 0) {
-      sd_bus_message_unref(request);
-      return result;
-    }
   }
-  return call_request(client, request, timeout_usec, error, reply);
+  if (result >= 0)
+    result = sd_bus_call(client->bus, request, timeout_usec, error, reply);
+  sd_bus_message_unref(request);
+  return result;
 }
 
 static plainroot_settings_result_v1 finish_call(
@@ -253,9 +224,10 @@ static plainroot_settings_result_v1 get_string_property(
   int result;
   if (client == NULL || property == NULL || value == NULL || value_size == 0)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  result = call_method(client, PROPERTIES_INTERFACE, "Get",
-                       GET_TIMEOUT_USEC, &error, &reply, "ss",
-                       INTERFACE_NAME, property);
+  g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&client->mutex);
+  result = call_method_locked(client, PROPERTIES_INTERFACE, "Get",
+                              GET_TIMEOUT_USEC, &error, &reply, "ss",
+                              INTERFACE_NAME, property);
   if (result < 0) {
     plainroot_settings_result_v1 mapped =
         finish_call(result, &error, error_buffer, error_buffer_size);
@@ -289,24 +261,13 @@ static plainroot_settings_result_v1 set_string_property(
     plainroot_settings_client *client, const char *property, const char *value,
     char *error_buffer, size_t error_buffer_size) {
   sd_bus_error error = SD_BUS_ERROR_NULL;
-  sd_bus_message *request = NULL;
   sd_bus_message *reply = NULL;
   int result;
   if (client == NULL || property == NULL || value == NULL)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  result = new_method_message(client, PROPERTIES_INTERFACE, "Set", &request);
-  if (result >= 0)
-    result = sd_bus_message_append(request, "ss", INTERFACE_NAME, property);
-  if (result >= 0)
-    result = sd_bus_message_open_container(request, SD_BUS_TYPE_VARIANT, "s");
-  if (result >= 0) result = sd_bus_message_append(request, "s", value);
-  if (result >= 0) result = sd_bus_message_close_container(request);
-  if (result < 0) {
-    sd_bus_message_unref(request);
-    set_error(error_buffer, error_buffer_size, NULL, NULL, result);
-    return result_from_error(result, NULL);
-  }
-  result = call_request(client, request, GET_TIMEOUT_USEC, &error, &reply);
+  g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&client->mutex);
+  result = call_method_locked(client, PROPERTIES_INTERFACE, "Set", GET_TIMEOUT_USEC,
+                              &error, &reply, "ssv", INTERFACE_NAME, property, "s", value);
   if (result < 0) {
     plainroot_settings_result_v1 mapped =
         finish_call(result, &error, error_buffer, error_buffer_size);
@@ -617,8 +578,9 @@ plainroot_settings_client_get_selection_snapshot_v1(
       color_scheme == NULL || color_scheme_size == 0 ||
       default_output == NULL || default_output_size == 0)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  result = call_method(client, INTERFACE_NAME, "GetSelectionSnapshot",
-                       GET_TIMEOUT_USEC, &error, &reply, NULL);
+  g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&client->mutex);
+  result = call_method_locked(client, INTERFACE_NAME, "GetSelectionSnapshot",
+                              GET_TIMEOUT_USEC, &error, &reply, NULL);
   if (result < 0) {
     plainroot_settings_result_v1 mapped =
         finish_call(result, &error, error_buffer, error_buffer_size);
@@ -670,8 +632,9 @@ plainroot_settings_client_get_appearance_snapshot_v1(
       color_scheme == NULL || color_scheme_size == 0 || wallpaper_path == NULL ||
       wallpaper_path_size == 0)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  result = call_method(client, INTERFACE_NAME, "GetAppearanceSnapshot",
-                       GET_TIMEOUT_USEC, &error, &reply, "s", output_name);
+  g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&client->mutex);
+  result = call_method_locked(client, INTERFACE_NAME, "GetAppearanceSnapshot",
+                              GET_TIMEOUT_USEC, &error, &reply, "s", output_name);
   if (result < 0) {
     plainroot_settings_result_v1 mapped =
         finish_call(result, &error, error_buffer, error_buffer_size);
@@ -725,12 +688,13 @@ plainroot_settings_client_apply_appearance_v1(
       gtk_theme == NULL || color_scheme == NULL || output_name == NULL ||
       wallpaper_path == NULL)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  result = call_method(client, INTERFACE_NAME, "ApplyAppearance",
-                       APPLY_TIMEOUT_USEC, &error, &reply, "sssssssss",
-                       expected_active_theme, expected_gtk_theme,
-                       expected_color_scheme, expected_wallpaper_path,
-                       active_theme, gtk_theme, color_scheme, output_name,
-                       wallpaper_path);
+  g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&client->mutex);
+  result = call_method_locked(client, INTERFACE_NAME, "ApplyAppearance",
+                              APPLY_TIMEOUT_USEC, &error, &reply, "sssssssss",
+                              expected_active_theme, expected_gtk_theme,
+                              expected_color_scheme, expected_wallpaper_path,
+                              active_theme, gtk_theme, color_scheme, output_name,
+                              wallpaper_path);
   if (result < 0) {
     plainroot_settings_result_v1 mapped =
         finish_call(result, &error, error_buffer, error_buffer_size);
@@ -801,8 +765,9 @@ plainroot_settings_result_v1 plainroot_settings_client_get_wallpaper_for_output_
   if (client == NULL || output_name == NULL || *output_name == '\0' ||
       value == NULL || value_size == 0)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  result = call_method(client, INTERFACE_NAME, "GetWallpaperForOutput",
-                       GET_TIMEOUT_USEC, &error, &reply, "s", output_name);
+  g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&client->mutex);
+  result = call_method_locked(client, INTERFACE_NAME, "GetWallpaperForOutput",
+                              GET_TIMEOUT_USEC, &error, &reply, "s", output_name);
   if (result < 0) {
     plainroot_settings_result_v1 mapped =
         finish_call(result, &error, error_buffer, error_buffer_size);
@@ -841,9 +806,10 @@ plainroot_settings_result_v1 plainroot_settings_client_set_wallpaper_for_output_
   if (client == NULL || output_name == NULL || *output_name == '\0' ||
       wallpaper_path == NULL)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  result = call_method(client, INTERFACE_NAME, "SetWallpaperForOutput",
-                       GET_TIMEOUT_USEC, &error, &reply, "ss", output_name,
-                       wallpaper_path);
+  g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&client->mutex);
+  result = call_method_locked(client, INTERFACE_NAME, "SetWallpaperForOutput",
+                              GET_TIMEOUT_USEC, &error, &reply, "ss", output_name,
+                              wallpaper_path);
   if (result < 0) {
     plainroot_settings_result_v1 mapped =
         finish_call(result, &error, error_buffer, error_buffer_size);
@@ -910,8 +876,9 @@ plainroot_settings_client_get_wallpaper_state_v1(
       image_path == NULL || image_path_size == 0 || solid_color == NULL ||
       solid_color_size == 0)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  result = call_method(client, INTERFACE_NAME, "GetWallpaperState",
-                       GET_TIMEOUT_USEC, &error, &reply, "s", output_name);
+  g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&client->mutex);
+  result = call_method_locked(client, INTERFACE_NAME, "GetWallpaperState",
+                              GET_TIMEOUT_USEC, &error, &reply, "s", output_name);
   if (result < 0) {
     plainroot_settings_result_v1 mapped =
         finish_call(result, &error, error_buffer, error_buffer_size);
@@ -977,12 +944,13 @@ plainroot_settings_client_apply_wallpaper_state_v1(
   if (client == NULL || output_name == NULL || output_name[0] == '\0' ||
       !valid_wallpaper_state_input(state, image_path, solid_color))
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  result = call_method(client, INTERFACE_NAME, "ApplyWallpaperState",
-                       APPLY_TIMEOUT_USEC, &error, &reply,
-                       "stubdss", output_name, state->revision,
-                       state->assignment_kind,
-                       (int)state->audio_reactive_enabled, state->audio_gain,
-                       image_path, solid_color);
+  g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&client->mutex);
+  result = call_method_locked(client, INTERFACE_NAME, "ApplyWallpaperState",
+                              APPLY_TIMEOUT_USEC, &error, &reply,
+                              "stubdss", output_name, state->revision,
+                              state->assignment_kind,
+                              (int)state->audio_reactive_enabled, state->audio_gain,
+                              image_path, solid_color);
   if (result < 0) {
     plainroot_settings_result_v1 mapped =
         finish_call(result, &error, error_buffer, error_buffer_size);
@@ -1067,8 +1035,9 @@ plainroot_settings_client_get_visualizer_state_v1(
       source_node_name == NULL || source_node_name_size == 0 ||
       accent_color == NULL || accent_color_size == 0)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  result = call_method(client, INTERFACE_NAME, "GetVisualizerState",
-                       GET_TIMEOUT_USEC, &error, &reply, NULL);
+  g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&client->mutex);
+  result = call_method_locked(client, INTERFACE_NAME, "GetVisualizerState",
+                              GET_TIMEOUT_USEC, &error, &reply, NULL);
   if (result < 0) {
     plainroot_settings_result_v1 mapped =
         finish_call(result, &error, error_buffer, error_buffer_size);
@@ -1184,13 +1153,14 @@ plainroot_settings_client_apply_visualizer_state_v1(
   sd_bus_error error = SD_BUS_ERROR_NULL;
   sd_bus_message *reply = NULL;
   uint64_t resulting_revision = 0;
-  int result = call_method(client, INTERFACE_NAME, "ApplyVisualizerState",
-                           APPLY_TIMEOUT_USEC, &error, &reply,
-                           "tubsusudsu", state->revision, mask,
-                           (int)selected.enabled, output_arg,
-                           selected.source_kind, source_node_arg,
-                           selected.view, selected.gain, accent_arg,
-                           selected.bar_count);
+  g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&client->mutex);
+  int result = call_method_locked(client, INTERFACE_NAME, "ApplyVisualizerState",
+                                  APPLY_TIMEOUT_USEC, &error, &reply,
+                                  "tubsusudsu", state->revision, mask,
+                                  (int)selected.enabled, output_arg,
+                                  selected.source_kind, source_node_arg,
+                                  selected.view, selected.gain, accent_arg,
+                                  selected.bar_count);
   if (result < 0) {
     plainroot_settings_result_v1 mapped =
         finish_call(result, &error, error_buffer, error_buffer_size);

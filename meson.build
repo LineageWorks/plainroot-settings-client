@@ -33,3 +33,15 @@ pkg.generate(
   subdirs: '.',
   requires_private: ['glib-2.0 >= 2.58', 'libsystemd'],
 )
+
+dbus_session = find_program('dbus-run-session', required: get_option('build_tests'))
+if dbus_session.found()
+  concurrent_client = executable('plainroot-settings-concurrent-client',
+    'tests/concurrent_client.c',
+    include_directories: include_directories('include'),
+    dependencies: [glib, systemd],
+    link_with: settings_client,
+    build_by_default: get_option('build_tests'))
+  test('Concurrent settings transactions on a shared client', dbus_session,
+    args: ['--', concurrent_client])
+endif
