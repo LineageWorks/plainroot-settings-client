@@ -612,13 +612,12 @@ plainroot_settings_client_get_selection_snapshot_v1(
   return PLAINROOT_SETTINGS_RESULT_OK;
 }
 
-plainroot_settings_result_v1
-plainroot_settings_client_get_appearance_snapshot_v1(
+static plainroot_settings_result_v1 get_appearance_snapshot(
     plainroot_settings_client *client, const char *output_name,
     char *active_theme, size_t active_theme_size,
     char *gtk_theme, size_t gtk_theme_size,
     char *color_scheme, size_t color_scheme_size,
-    char *wallpaper_path, size_t wallpaper_path_size,
+    char *wallpaper_path, size_t wallpaper_path_size, uint64_t *wallpaper_revision,
     char *error_buffer, size_t error_buffer_size) {
   sd_bus_error error = SD_BUS_ERROR_NULL;
   sd_bus_message *reply = NULL;
@@ -626,14 +625,18 @@ plainroot_settings_client_get_appearance_snapshot_v1(
   const char *gtk = NULL;
   const char *scheme = NULL;
   const char *wallpaper = NULL;
+  uint64_t revision = 0;
+  const gboolean use_revision = wallpaper_revision != NULL;
   int result;
   if (client == NULL || output_name == NULL || active_theme == NULL ||
       active_theme_size == 0 || gtk_theme == NULL || gtk_theme_size == 0 ||
-      color_scheme == NULL || color_scheme_size == 0 || wallpaper_path == NULL ||
-      wallpaper_path_size == 0)
+      color_scheme == NULL || color_scheme_size == 0 ||
+      (!use_revision && (wallpaper_path == NULL || wallpaper_path_size == 0)))
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
   g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&client->mutex);
-  result = call_method_locked(client, INTERFACE_NAME, "GetAppearanceSnapshot",
+  result = call_method_locked(client, INTERFACE_NAME,
+                              use_revision ? "GetAppearanceSnapshotV2"
+                                           : "GetAppearanceSnapshot",
                               GET_TIMEOUT_USEC, &error, &reply, "s", output_name);
   if (result < 0) {
     plainroot_settings_result_v1 mapped =
@@ -641,10 +644,11 @@ plainroot_settings_client_get_appearance_snapshot_v1(
     sd_bus_error_free(&error);
     return mapped;
   }
-  result = sd_bus_message_read(reply, "ssss", &active, &gtk, &scheme,
-                               &wallpaper);
+  result = use_revision
+      ? sd_bus_message_read(reply, "ssst", &active, &gtk, &scheme, &revision)
+      : sd_bus_message_read(reply, "ssss", &active, &gtk, &scheme, &wallpaper);
   if (result <= 0 || active == NULL || gtk == NULL || scheme == NULL ||
-      wallpaper == NULL) {
+      (!use_revision && wallpaper == NULL)) {
     set_error(error_buffer, error_buffer_size, NULL,
               "appearance snapshot reply was malformed", 0);
     sd_bus_message_unref(reply);
@@ -654,7 +658,7 @@ plainroot_settings_client_get_appearance_snapshot_v1(
   if (strlen(active) + 1 > active_theme_size ||
       strlen(gtk) + 1 > gtk_theme_size ||
       strlen(scheme) + 1 > color_scheme_size ||
-      strlen(wallpaper) + 1 > wallpaper_path_size) {
+      (!use_revision && strlen(wallpaper) + 1 > wallpaper_path_size)) {
     set_error(error_buffer, error_buffer_size, NULL,
               "appearance snapshot does not fit the destination buffers", 0);
     sd_bus_message_unref(reply);
@@ -664,7 +668,84 @@ plainroot_settings_client_get_appearance_snapshot_v1(
   memcpy(active_theme, active, strlen(active) + 1);
   memcpy(gtk_theme, gtk, strlen(gtk) + 1);
   memcpy(color_scheme, scheme, strlen(scheme) + 1);
-  memcpy(wallpaper_path, wallpaper, strlen(wallpaper) + 1);
+  if (use_revision)
+    *wallpaper_revision = revision;
+  else
+    memcpy(wallpaper_path, wallpaper, strlen(wallpaper) + 1);
+  sd_bus_message_unref(reply);
+  sd_bus_error_free(&error);
+  return PLAINROOT_SETTINGS_RESULT_OK;
+}
+
+plainroot_settings_result_v1
+plainroot_settings_client_get_appearance_snapshot_v1(
+    plainroot_settings_client *client, const char *output_name,
+    char *active_theme, size_t active_theme_size,
+    char *gtk_theme, size_t gtk_theme_size,
+    char *color_scheme, size_t color_scheme_size,
+    char *wallpaper_path, size_t wallpaper_path_size,
+    char *error_buffer, size_t error_buffer_size) {
+  return get_appearance_snapshot(client, output_name,
+      active_theme, active_theme_size, gtk_theme, gtk_theme_size,
+      color_scheme, color_scheme_size, wallpaper_path, wallpaper_path_size,
+      NULL, error_buffer, error_buffer_size);
+}
+
+plainroot_settings_result_v1
+plainroot_settings_client_get_appearance_snapshot_v2(
+    plainroot_settings_client *client, const char *output_name,
+    char *active_theme, size_t active_theme_size,
+    char *gtk_theme, size_t gtk_theme_size,
+    char *color_scheme, size_t color_scheme_size,
+    uint64_t *wallpaper_revision,
+    char *error_buffer, size_t error_buffer_size) {
+  if (wallpaper_revision == NULL)
+    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
+  return get_appearance_snapshot(client, output_name,
+      active_theme, active_theme_size, gtk_theme, gtk_theme_size,
+      color_scheme, color_scheme_size, NULL, 0, wallpaper_revision,
+      error_buffer, error_buffer_size);
+}
+
+static plainroot_settings_result_v1 apply_appearance(
+    plainroot_settings_client *client,
+    const char *expected_active_theme, const char *expected_gtk_theme,
+    const char *expected_color_scheme, const char *expected_wallpaper_path,
+    uint64_t expected_wallpaper_revision,
+    const char *active_theme, const char *gtk_theme,
+    const char *color_scheme, const char *output_name,
+    const char *wallpaper_path,
+    char *error_buffer, size_t error_buffer_size) {
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  sd_bus_message *reply = NULL;
+  int result;
+  if (client == NULL || expected_active_theme == NULL ||
+      expected_gtk_theme == NULL || expected_color_scheme == NULL ||
+      active_theme == NULL ||
+      gtk_theme == NULL || color_scheme == NULL || output_name == NULL ||
+      wallpaper_path == NULL)
+    return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
+  g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&client->mutex);
+  if (expected_wallpaper_path == NULL)
+    result = call_method_locked(client, INTERFACE_NAME, "ApplyAppearanceV2",
+                                APPLY_TIMEOUT_USEC, &error, &reply, "ssstsssss",
+                                expected_active_theme, expected_gtk_theme,
+                                expected_color_scheme, expected_wallpaper_revision,
+                                active_theme, gtk_theme, color_scheme, output_name,
+                                wallpaper_path);
+  else
+    result = call_method_locked(client, INTERFACE_NAME, "ApplyAppearance",
+                                APPLY_TIMEOUT_USEC, &error, &reply, "sssssssss",
+                                expected_active_theme, expected_gtk_theme,
+                                expected_color_scheme, expected_wallpaper_path,
+                                active_theme, gtk_theme, color_scheme, output_name,
+                                wallpaper_path);
+  if (result < 0) {
+    plainroot_settings_result_v1 mapped =
+        finish_call(result, &error, error_buffer, error_buffer_size);
+    sd_bus_error_free(&error);
+    return mapped;
+  }
   sd_bus_message_unref(reply);
   sd_bus_error_free(&error);
   return PLAINROOT_SETTINGS_RESULT_OK;
@@ -679,31 +760,26 @@ plainroot_settings_client_apply_appearance_v1(
     const char *color_scheme, const char *output_name,
     const char *wallpaper_path,
     char *error_buffer, size_t error_buffer_size) {
-  sd_bus_error error = SD_BUS_ERROR_NULL;
-  sd_bus_message *reply = NULL;
-  int result;
-  if (client == NULL || expected_active_theme == NULL ||
-      expected_gtk_theme == NULL || expected_color_scheme == NULL ||
-      expected_wallpaper_path == NULL || active_theme == NULL ||
-      gtk_theme == NULL || color_scheme == NULL || output_name == NULL ||
-      wallpaper_path == NULL)
+  if (expected_wallpaper_path == NULL)
     return PLAINROOT_SETTINGS_RESULT_INVALID_ARGUMENT;
-  g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&client->mutex);
-  result = call_method_locked(client, INTERFACE_NAME, "ApplyAppearance",
-                              APPLY_TIMEOUT_USEC, &error, &reply, "sssssssss",
-                              expected_active_theme, expected_gtk_theme,
-                              expected_color_scheme, expected_wallpaper_path,
-                              active_theme, gtk_theme, color_scheme, output_name,
-                              wallpaper_path);
-  if (result < 0) {
-    plainroot_settings_result_v1 mapped =
-        finish_call(result, &error, error_buffer, error_buffer_size);
-    sd_bus_error_free(&error);
-    return mapped;
-  }
-  sd_bus_message_unref(reply);
-  sd_bus_error_free(&error);
-  return PLAINROOT_SETTINGS_RESULT_OK;
+  return apply_appearance(client, expected_active_theme, expected_gtk_theme,
+      expected_color_scheme, expected_wallpaper_path, 0, active_theme, gtk_theme,
+      color_scheme, output_name, wallpaper_path, error_buffer, error_buffer_size);
+}
+
+plainroot_settings_result_v1
+plainroot_settings_client_apply_appearance_v2(
+    plainroot_settings_client *client,
+    const char *expected_active_theme, const char *expected_gtk_theme,
+    const char *expected_color_scheme, uint64_t expected_wallpaper_revision,
+    const char *active_theme, const char *gtk_theme,
+    const char *color_scheme, const char *output_name,
+    const char *wallpaper_path,
+    char *error_buffer, size_t error_buffer_size) {
+  return apply_appearance(client, expected_active_theme, expected_gtk_theme,
+      expected_color_scheme, NULL, expected_wallpaper_revision, active_theme,
+      gtk_theme, color_scheme, output_name, wallpaper_path,
+      error_buffer, error_buffer_size);
 }
 
 plainroot_settings_result_v1 plainroot_settings_client_get_active_theme_v1(

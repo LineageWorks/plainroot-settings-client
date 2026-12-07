@@ -156,6 +156,31 @@ plainroot_settings_client_apply_appearance_v1(
     const char *wallpaper_path,
     char *error_buffer, size_t error_buffer_size);
 
+/* Capture the per-output wallpaper state revision with the appearance
+ * settings. It covers image, solid color, no assignment, and audio effects.
+ * An empty output name returns revision zero for a theme-only operation. */
+PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
+plainroot_settings_client_get_appearance_snapshot_v2(
+    plainroot_settings_client *client, const char *output_name,
+    char *active_theme, size_t active_theme_size,
+    char *gtk_theme, size_t gtk_theme_size,
+    char *color_scheme, size_t color_scheme_size,
+    uint64_t *wallpaper_revision,
+    char *error_buffer, size_t error_buffer_size);
+
+/* Commit a theme and optional wallpaper using the v2 snapshot. A stale
+ * revision returns CONFLICT without committing settings or wallpaper.
+ * Use revision zero and an empty wallpaper path for a theme-only operation. */
+PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
+plainroot_settings_client_apply_appearance_v2(
+    plainroot_settings_client *client,
+    const char *expected_active_theme, const char *expected_gtk_theme,
+    const char *expected_color_scheme, uint64_t expected_wallpaper_revision,
+    const char *active_theme, const char *gtk_theme,
+    const char *color_scheme, const char *output_name,
+    const char *wallpaper_path,
+    char *error_buffer, size_t error_buffer_size);
+
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
 plainroot_settings_client_get_active_theme_v1(
     plainroot_settings_client *client, char *value, size_t value_size,
