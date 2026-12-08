@@ -1,3 +1,12 @@
+/**
+ * @file
+ * @brief Typed session settings snapshots, change subscriptions, and appearance updates.
+ *
+ * Synchronous calls are serialized. Dispatch runs on the client-creation
+ * thread. Read a fresh snapshot after a revision notification and use its
+ * revision when applying updates that detect concurrent changes.
+ */
+
 #ifndef PLAINROOT_SETTINGS_CLIENT_H
 #define PLAINROOT_SETTINGS_CLIENT_H
 
@@ -22,7 +31,7 @@ extern "C" {
 
 typedef struct plainroot_settings_client plainroot_settings_client;
 
-/* Numeric values are stable and new result categories are appended. BUS_ERROR
+/** Numeric values are stable and new result categories are appended. BUS_ERROR
  * means the transport failure did not match a known category. */
 typedef enum plainroot_settings_result_v1 {
   PLAINROOT_SETTINGS_RESULT_OK = 0,
@@ -91,7 +100,7 @@ typedef enum plainroot_settings_visualizer_field_v1 {
   PLAINROOT_SETTINGS_VISUALIZER_FIELD_ALL = (1u << 7) - 1u,
 } plainroot_settings_visualizer_field_v1;
 
-/* Session-global overlay preferences. Strings are supplied separately to
+/** Session-global overlay preferences. Strings are supplied separately to
  * get/apply so callers can choose their storage and buffer sizes. Set
  * struct_size before get/apply. On apply, update_mask selects fields to write;
  * revision is the expected revision from get. Gain is finite in [0, 10],
@@ -112,7 +121,7 @@ typedef struct plainroot_settings_visualizer_state_v1 {
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_client *
 plainroot_settings_client_create_v1(char *error_buffer,
                                   size_t error_buffer_size);
-/* The result output is optional and receives a typed failure category if
+/** The result output is optional and receives a typed failure category if
  * creating the session-bus connection fails. */
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_client *
 plainroot_settings_client_create_with_result_v1(
@@ -121,7 +130,7 @@ plainroot_settings_client_create_with_result_v1(
 PLAINROOT_SETTINGS_CLIENT_API void
 plainroot_settings_client_destroy(plainroot_settings_client *client);
 
-/* Read the three user-facing selection settings in one service operation.
+/** Read the three user-facing selection settings in one service operation.
  * The service captures all values together. No output is modified if a
  * destination is invalid, too small, or the request fails. */
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
@@ -132,7 +141,7 @@ plainroot_settings_client_get_selection_snapshot_v1(
     char *default_output, size_t default_output_size,
     char *error_buffer, size_t error_buffer_size);
 
-/* Capture the settings relevant to an Appearance apply in one daemon call.
+/** Capture the settings relevant to an Appearance apply in one daemon call.
  * output_name may be empty when the operation does not assign a wallpaper. */
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
 plainroot_settings_client_get_appearance_snapshot_v1(
@@ -143,7 +152,7 @@ plainroot_settings_client_get_appearance_snapshot_v1(
     char *wallpaper_path, size_t wallpaper_path_size,
     char *error_buffer, size_t error_buffer_size);
 
-/* Compare against a previously captured snapshot and update all appearance
+/** Compare against a previously captured snapshot and update all appearance
  * selections plus an optional output wallpaper in one service transaction.
  * An empty output name means no wallpaper assignment is part of this update. */
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
@@ -156,7 +165,7 @@ plainroot_settings_client_apply_appearance_v1(
     const char *wallpaper_path,
     char *error_buffer, size_t error_buffer_size);
 
-/* Capture the per-output wallpaper state revision with the appearance
+/** Capture the per-output wallpaper state revision with the appearance
  * settings. It covers image, solid color, no assignment, and audio effects.
  * An empty output name returns revision zero for a theme-only operation. */
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
@@ -168,7 +177,7 @@ plainroot_settings_client_get_appearance_snapshot_v2(
     uint64_t *wallpaper_revision,
     char *error_buffer, size_t error_buffer_size);
 
-/* Commit a theme and optional wallpaper using the v2 snapshot. A stale
+/** Commit a theme and optional wallpaper using the v2 snapshot. A stale
  * revision returns CONFLICT without committing settings or wallpaper.
  * Use revision zero and an empty wallpaper path for a theme-only operation. */
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
@@ -189,7 +198,7 @@ PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
 plainroot_settings_client_get_color_scheme_v1(
     plainroot_settings_client *client, char *value, size_t value_size,
     char *error_buffer, size_t error_buffer_size);
-/* Default output uses a stable Wayland output name. An empty value means the
+/** Default output uses a stable Wayland output name. An empty value means the
  * application should choose its documented fallback. */
 PLAINROOT_SETTINGS_CLIENT_API plainroot_settings_result_v1
 plainroot_settings_client_get_default_output_v1(
@@ -222,7 +231,7 @@ plainroot_settings_client_set_wallpaper_for_output_v1(
     const char *wallpaper_path, char *error_buffer,
     size_t error_buffer_size);
 
-/* The typed per-output snapshot distinguishes an unassigned output, an image,
+/** The typed per-output snapshot distinguishes an unassigned output, an image,
  * and an explicit solid color. A missing legacy kind is inferred from the
  * path-only WallpaperOutput value. On get, set state->struct_size before the
  * call; image_path and solid_color are always written as NUL-terminated
@@ -278,7 +287,7 @@ plainroot_settings_client_subscribe_visualizer_state_changes_v1(
     plainroot_settings_client *client,
     plainroot_settings_visualizer_state_changed_fn callback,
     void *user_data);
-/* Dispatch queued D-Bus notifications on the thread that created the client.
+/** Dispatch queued D-Bus notifications on the thread that created the client.
  * The client watches its sd-bus descriptor on the default GLib main context,
  * which wakes integrated event loops. Signal handlers only enqueue values;
  * consumer callbacks run here. Synchronous calls and subscription changes
